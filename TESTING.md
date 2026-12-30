@@ -44,6 +44,33 @@ try {
 
 With the same test-only selection code, six cases from the three PRs together and 15 cases from the full set passed on **each** of an RX 9070 XT and an integrated AMD Radeon. These are repeat runs of existing checks. On the integrated device D3D12 reported unified memory. Pool readings track resource lifetime there and do not imply an equal reduction in dedicated VRAM.
 
+## Intermittent DXIL counter test
+
+If `pipeline::shed_tests::store_dxil_moves_host_dxil_into_sheddable_slot` fails on `after[2]` or `after[3]`, rerun the four shader tests in isolation.
+
+```powershell
+cargo test --locked -p larp-gpu --lib -- pipeline::shed_tests:: --test-threads=1
+```
+
+Three fixtures can update the same process-wide counters between the store test's two reads. In 160 runs of the four tests with four threads, the check failed 11 times on unmodified upstream `5564fcd` and 17 times on the test branch. Both passed 40 of 40 runs using one thread. The two revisions have identical `pipeline.rs` files.
+
+The [optional test patch](tools/dxil-test-counters.patch) uses one lock for those three fixtures and preserves both assertions. It only changes a `#[cfg(test)]` module. All 924 enabled GPU library tests and 500 four-thread repetitions of the group passed with it on the combined source. The patch is separate from the runtime changes and the reported workspace test counts. Investigate any remaining failures.
+
+In a clean source checkout, use the following to try the patch and remove it again.
+
+```powershell
+$counterPatch = (Resolve-Path ..\rdna-input-vram\tools\dxil-test-counters.patch).Path
+git apply --whitespace=error $counterPatch
+if ($LASTEXITCODE) { throw 'Test patch failed to apply' }
+try {
+    cargo test --locked -p larp-gpu --lib -- pipeline::shed_tests:: --test-threads=4
+    if ($LASTEXITCODE) { throw 'Shader test failed' }
+} finally {
+    git apply -R $counterPatch
+    if ($LASTEXITCODE) { throw 'Could not remove the test patch' }
+}
+```
+
 ## DualSense
 
 Use the same settings on the base and patch 01. Start with native PlayStation HID enabled, no virtual controller remapper and no forced SDL routing. Use two different physical controllers. The reader can identify the same unit across transports.

@@ -1,0 +1,104 @@
+diff --git a/crates/larp-gpu/src/rt.rs b/crates/larp-gpu/src/rt.rs
+index 9a34b0d..326e542 100644
+--- a/crates/larp-gpu/src/rt.rs
++++ b/crates/larp-gpu/src/rt.rs
+@@ -1677,7 +1677,99 @@ fn take_stale_table<T>(
+ /// Release only the cache's reference, outside its lock. Existing top
+ /// levels and lists retain their own holds, just as on replacement in `live`.
+ pub(crate) fn trim_live_cache() {
++    #[cfg(test)]
++    let start = std::time::Instant::now();
+     drop(take_stale_table(&LIVE, &BOTTOMS));
++    #[cfg(test)]
++    LAST_TRIM_NS.store(start.elapsed().as_nanos().max(1) as u64, Ordering::Relaxed);
++}
++
++#[cfg(test)]
++static LAST_TRIM_NS: AtomicU64 = AtomicU64::new(0);
++
++#[cfg(test)]
++#[test]
++#[ignore = "isolated D3D12 maintenance timing, run in release mode"]
++fn stale_table_sweep_cost() {
++    use std::time::Duration;
++
++    let host = host().unwrap();
++    let tick = || {
++        let flight = host.new_list().unwrap();
++        flight.close();
++        host.execute(&[&flight]);
++        flight.release();
++    };
++    const TOTAL: u64 = 32 << 20;
++    // Keep eight 4 MiB slabs in every case. The live map and the
++    // top-level holds are two distinct ways to retain the same allocations.
++    assert_eq!(slab_size(), 4 << 20);
++    assert!(LIVE.read().unwrap().is_none());
++    let mut cases = [
++        (8, "last"),
++        (512, "last"),
++        (4096, "last"),
++        (32768, "last"),
++        (32768, "map"),
++        (32768, "top"),
++    ];
++    crate::host::now_ms();
++    for pass in 0..6 {
++        for &(n, owner) in &cases {
++            assert_eq!(slabs().leases, 0);
++            let mut table = Vec::new();
++            let mut offsets = Vec::new();
++            let mut leases = Vec::new();
++            let mut buffers = Vec::new();
++            let mut kept = BTreeSet::new();
++            for index in 0..n {
++                let lease = Arc::new(Lease::take(TOTAL / n, false).unwrap());
++                if kept.insert(lease.slab) {
++                    buffers.push(lease.resource.clone());
++                }
++                table.extend([index + 1, lease.gpu]);
++                offsets.push(NONE);
++                leases.push(lease);
++            }
++            assert_eq!(buffers.len(), 8);
++            assert_eq!(slabs().leased, TOTAL);
++            let holds = Arc::new(Holds {
++                buffers,
++                leases,
++                spans: Vec::new(),
++            });
++            let top = (owner == "top").then(|| holds.clone());
++            let other = (owner == "map").then(|| holds.leases.clone());
++            let gpu = upload_live_tables(&table, &offsets).expect("live table");
++            let snapshot = Arc::new(Live {
++                table: Vec::new(),
++                offsets: Vec::new(),
++                entries: n as u32,
++                gpu: Some(gpu),
++                holds,
++                ranges: Arc::new(Vec::new()),
++            });
++            let at = BOTTOMS.load(Ordering::Acquire);
++            assert!(LIVE.write().unwrap().replace((at, snapshot)).is_none());
++            BOTTOMS.fetch_add(1, Ordering::Release);
++            // Use the ordinary elapsed-time check and delayed retirement.
++            std::thread::sleep(Duration::from_millis(1050));
++            LAST_TRIM_NS.store(0, Ordering::Relaxed);
++            tick();
++            let ns = LAST_TRIM_NS.load(Ordering::Relaxed);
++            assert!(ns != 0 && LIVE.read().unwrap().is_none());
++            let leased = slabs().leased;
++            assert_eq!(leased, if owner == "last" { 0 } else { TOTAL });
++            drop(top);
++            drop(other);
++            for _ in 0..68 {
++                tick();
++            }
++            assert_eq!(slabs().leases, 0);
++            eprintln!("trim_cost,{pass},{n},{owner},{TOTAL},{leased},{ns}");
++        }
++        cases.reverse();
++    }
+ }
+
+ #[cfg(test)]

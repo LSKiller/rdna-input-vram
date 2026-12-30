@@ -24,6 +24,41 @@ The two list cases copied a total of 64 bytes of table entries through a gated g
 
 These are lifetime tests. Returning a placed resource to a shared heap can free space for reuse without lowering the driver’s resident memory. Peak usage was unchanged in these cases. No ray tracing dispatch, real scene transition or frame-rate measurement was performed. Large tables can move release work to the sweep. Check frame times in a game before merging.
 
+## Sweep cost
+
+A stale table can take time to release on the submitting thread. In this [release build sample](sweep-cost.csv), each case held 32 MiB in eight 4 MiB D3D12 slabs. Splitting the same payload into many small allocations increased the cost when the table held the last reference to each allocation.
+
+| Leases | Other owners at sweep | Median (µs) | Maximum (µs) |
+|---:|---|---:|---:|
+| 8 | None | 12.55 | 33.4 |
+| 512 | None | 63.2 | 72.4 |
+| 4,096 | None | 393.9 | 439.4 |
+| 32,768 | None | 2,870.8 | 3,098.0 |
+| 32,768 | Each lease retained separately | 230.7 | 265.9 |
+| 32,768 | One shared hold retained | 1.85 | 2.7 |
+
+The [test-only probe](control/sweep-cost.patch) times the cache check and drop inside the ordinary sweep. It excludes the wait, queue submission and later deferred retirement. It uses a synthetic stale table, real GPU buffers and empty ranges and sparse spans. The two retained cases model individual references (`map`) and a shared reference (`top`). Both kept all 32 MiB until the additional owner went away. Each case ran six times in alternating order. No rays were dispatched. The largest sample took about 3.10 ms. Check frame times around large scene changes before adopting patch 23.
+
+Start in a clean source checkout containing patch 23 beside this repository. Use a fresh PowerShell session and a D3D12 device with ray tracing support.
+
+```powershell
+$probe = (Resolve-Path ..\rdna-input-vram\raytracing\control\sweep-cost.patch).Path
+git apply --whitespace=error $probe
+if ($LASTEXITCODE) { throw 'Probe failed to apply' }
+try {
+    $env:LARP_SWEEP = '1'
+    $env:LARP_BURY_LAG = '64'
+    $env:LARP_RT_SLAB_MB = '4'
+    cargo test --locked --release -p larp-gpu --lib --target-dir target -- rt::stale_table_sweep_cost --ignored --exact --nocapture --test-threads=1
+    if ($LASTEXITCODE) { throw 'Timing check failed' }
+} finally {
+    git apply -R $probe
+    if ($LASTEXITCODE) { throw 'Could not remove the probe' }
+}
+```
+
+Expect 36 lines beginning with `trim_cost,`. The remaining fields match the CSV, with timings in nanoseconds.
+
 ## Verification
 
 The standalone tree `86f0910cf6417196d70fd952cb5e952614da70e1` passed 897 GPU and 49 overlay library tests, plus the isolated list ownership check. The [combined checkout](../README.md#reproduce-a-review) with `-Set RayTracing` produced `0bec5b24c71f764ea06a88ef7a095aeaa8802bd0`. All 1,896 enabled workspace tests passed. The 54 opt-in tests are outside that count. Another 29 selected GPU tests passed in separate processes.

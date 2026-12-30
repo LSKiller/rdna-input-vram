@@ -1,0 +1,44 @@
+diff --git a/crates/larp-gpu/src/pipeline.rs b/crates/larp-gpu/src/pipeline.rs
+index f8b3787..df79409 100644
+--- a/crates/larp-gpu/src/pipeline.rs
++++ b/crates/larp-gpu/src/pipeline.rs
+@@ -1386,6 +1386,15 @@ pub(crate) fn live_quads_report() {
+ #[cfg(test)]
+ mod shed_tests {
+     use super::*;
++
++    // These fixtures add and remove DXIL from the process-wide KEPT counters.
++    // Keep their updates out of the before/after window in the store test.
++    static DXIL_COUNTERS: Mutex<()> = Mutex::new(());
++
++    fn lock_dxil_counters() -> std::sync::MutexGuard<'static, ()> {
++        DXIL_COUNTERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
++    }
++
+     // Ported from DarlingLucia 03ad2d8 (LARP_SHED_DXIL).
+     fn host_shader(dxil: Vec<u8>) -> larp_shader::emit::HostShader {
+         larp_shader::emit::HostShader { stage: larp_shader::HwStage::Ps, dxil, user_data: Vec::new(), samplers: Vec::new(), static_samplers: Vec::new(), root_cbvs: Vec::new(), root_srvs: Vec::new(), root_uavs: Vec::new(), root_indexed_views: Vec::new(), half_views: Vec::new(), half_accesses: 0, lds_meetings: [0; 2], constant_reads: Vec::new(), slot_views: Vec::new(), promoted_cbvs: Vec::new(), promoted_srvs: Vec::new(), promoted_table_srvs: Vec::new(), promoted_bundle: 0, promoted_samplers: Vec::new(), promoted_table_uavs: Vec::new(), raw_uav_shift_base: 0, packed_shifts: false }
+@@ -1419,6 +1428,7 @@ mod shed_tests {
+     }
+     #[test]
+     fn store_dxil_moves_host_dxil_into_sheddable_slot() {
++        let _guard = lock_dxil_counters();
+         let mut t = Translated { host: host_shader(vec![1, 2, 3, 4]), used: Vec::new(), stores: false, stores_by_address: false, stores_images: false, threads: None, replaced: false, dxil: Mutex::new(None), plan: OnceLock::new() };
+         let before = kept();
+         t.store_dxil();
+@@ -1431,6 +1441,7 @@ mod shed_tests {
+     }
+     #[test]
+     fn shed_and_reload_round_trip_normal_and_quad_masked() {
++        let _guard = lock_dxil_counters();
+         let s = shader("pixel", b"fake-container-normal", Some(translated(vec![1, 2, 3, 4], false)), None);
+         let reload = |_: &[u8], quad: bool| {
+             assert!(!quad);
+@@ -1453,6 +1464,7 @@ mod shed_tests {
+     }
+     #[test]
+     fn shed_dxil_opt_out_replaced_and_unpersisted_are_not_shed() {
++        let _guard = lock_dxil_counters();
+         let reload = |_: &[u8], _: bool| Some(Arc::from(&[1u8, 2][..]));
+         let s = shader("pixel", b"fake-container-optout", Some(translated(vec![1, 2], false)), None);
+         assert_eq!(s.shed_dxil_if_safe_with(false, false, &reload), None);
