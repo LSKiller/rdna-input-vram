@@ -12,6 +12,34 @@ The [individual follow-up patches 09–12](followup/README.md) remain available 
 
 A separate integration run merged the published branches for #66, #65 and #64 (tree `40289a7a13d96ec41e07e40d82c0ed7e05609a74`). All 1,250 enabled tests passed again across the GPU, HLE and overlay libraries, plus 11 opt-in GPU tests in isolated processes. In-game measurements and physical controller checks remain open.
 
+## Reproduce a review
+
+Use a local upstream clone containing `5564fcdbd3b48e52b9ccdd1167502db2a4d4c854`, Git with a committer identity, and PowerShell. Put this repository beside the upstream clone. From the upstream checkout, [prepare a detached worktree](tools/New-RdnaReview.ps1) for the four changes in #66 and run the regular library tests with the project's Windows build prerequisites.
+
+```powershell
+..\rdna-input-vram\tools\New-RdnaReview.ps1 -Set VramCleanup -Destination ..\rdna-check-66
+if (-not $?) { throw 'Preparation failed' }
+Push-Location ..\rdna-check-66
+try {
+    cargo test --locked --no-fail-fast -p larp-gpu -p larp-overlay --lib --target-dir target
+    if ($LASTEXITCODE) { throw 'Tests failed' }
+} finally { Pop-Location }
+```
+
+Choose a **new destination** for each run. The script uses local patches, applies #66 with Git's three-way fallback where it overlaps #65, and checks file trees against the tested revisions. It leaves the original working files and branch alone. It never pushes or merges a remote branch.
+
+| `-Set` | Contents |
+|---|---|
+| `DualSense` | Only #64 |
+| `VramLifetime` | Only #65 |
+| `VramCleanup` | Only #66 |
+| `Reviews` (default) | All three PRs together |
+| `Streaming` | Reviews and 13–16 |
+| `Buffers` | Reviews and 13–18 |
+| `Reconstruction` | Reviews and 13–20 |
+
+For a set including #64 add `-p larp-hle` to the library tests. The isolated GPU checks are described in the linked experiment notes. Use [the test guide](TESTING.md) to check controller behavior and compare memory use in a game.
+
 ## Further VRAM experiments
 
 [Experiments 13–16 and hardware checks](streaming/README.md) cover Streamline tag images, speculative ray tracing heaps, old depth and motion sizes, and the admission of optional copies during texture streaming. These four patches are separate from the open reviews. Each includes a regression test. The baseline comparisons use real D3D12 resources on a Radeon RX 9070 XT and controlled inputs.

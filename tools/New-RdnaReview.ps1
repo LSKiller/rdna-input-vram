@@ -1,0 +1,91 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Prepare one detached local test checkout. Run this from an upstream clone.
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][string]$Destination,
+    [ValidateSet('DualSense', 'VramLifetime', 'VramCleanup', 'Reviews', 'Streaming', 'Buffers', 'Reconstruction')]
+    [string]$Set = 'Reviews',
+    [string]$Source = '.'
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$root = Split-Path -Parent $PSScriptRoot
+$base = '5564fcdbd3b48e52b9ccdd1167502db2a4d4c854'
+$checkout = (Resolve-Path -LiteralPath $Source).Path
+$out = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Destination)
+if (Test-Path -LiteralPath $out) { throw "Choose a new directory. Already exists at $out" }
+if ($env:GIT_INDEX_FILE -or $env:GIT_DIR -or $env:GIT_WORK_TREE) {
+    throw 'Run outside a Git hook with the normal index and working directory.'
+}
+git -C $checkout cat-file -e "$base^{commit}"
+if ($LASTEXITCODE) { throw "The source checkout needs upstream commit $base" }
+
+# Tree IDs refer to file contents. Local commit IDs vary with the committer.
+$trees = @{
+    DualSense = '882b031f9389489ea75169962273da9d212a9b51'
+    VramLifetime = '39df9d36a6a9941f785ed2dcb0b051585a4de524'
+    VramCleanup = '940d80323acac3f9c6769d708f7011bd549888fe'
+    Reviews = '40289a7a13d96ec41e07e40d82c0ed7e05609a74'
+    Streaming = '474d1ec5c5c1e163a7fee96316fd1c0f77cff313'
+    Buffers = '428301ebc357c37e2583813ba22c89ad01edd23c'
+    Reconstruction = 'c813b14cdd3521c243ba252936b54c694c9d0952'
+}
+$series = @{
+    DualSense = @(
+        'patches/0001-dualsense-input.patch'
+        'patches/0005-motor-stop.patch'
+    )
+    VramLifetime = @(
+        'patches/0002-xess-headroom.patch'
+        'patches/0003-copy-quotas.patch'
+        'patches/0004-alias-pool-overlay.patch'
+        'patches/0006-frame-input-resize.patch'
+        'patches/0007-stale-layout.patch'
+        'patches/0008-alias-lifetime.patch'
+    )
+    VramCleanup = @(
+        'standalone/0066-vram-cleanup.patch'
+    )
+    Streaming = @(
+        'streaming/0013-streamline-tag-images.patch'
+        'streaming/0014-tile-spare-budget.patch'
+        'streaming/0015-cold-input-sizes.patch'
+        'streaming/0016-streaming-copy-room.patch'
+    )
+    Buffers = @(
+        'buffers/0017-frame-warp-output.patch'
+        'buffers/0018-pack-copy-tails.patch'
+    )
+    Reconstruction = @(
+        'reconstruction/0019-refused-rr-guides.patch'
+        'reconstruction/0020-rr-reactive-mask.patch'
+    )
+}
+$series.Reviews = @($series.DualSense + $series.VramLifetime | Sort-Object) + $series.VramCleanup
+$order = @('Reviews', 'Streaming', 'Buffers', 'Reconstruction')
+$stages = if ($Set -in $order) {
+    foreach ($stage in $order) {
+        $stage
+        if ($stage -eq $Set) { break }
+    }
+} else { $Set }
+foreach ($stage in $stages) {
+    foreach ($file in $series[$stage]) {
+        if (-not (Test-Path -LiteralPath (Join-Path $root $file) -PathType Leaf)) { throw "Missing $file" }
+    }
+}
+
+git -C $checkout worktree add --detach $out $base
+if ($LASTEXITCODE) { throw 'Worktree creation failed' }
+foreach ($stage in $stages) {
+    $paths = @($series[$stage] | ForEach-Object { Join-Path $root $_ })
+    git -C $out am --3way --whitespace=error @paths
+    if ($LASTEXITCODE) { throw "Could not apply $stage. Inspect git status in $out" }
+    $tree = git -C $out rev-parse 'HEAD^{tree}'
+    if ($LASTEXITCODE -or $tree -ne $trees[$stage]) { throw "Unexpected source tree for $stage ($tree)" }
+    Write-Output "Verified $stage ($tree)"
+}
+$changes = git -C $out status --porcelain --untracked-files=no
+if ($LASTEXITCODE -or $changes) { throw "Check the working files in $out" }
+Write-Output "Ready at $out"
