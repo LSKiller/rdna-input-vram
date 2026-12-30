@@ -1,5 +1,11 @@
 # Vodka RDNA · DualSense input and VRAM
 
+The first eight changes are under review on GTA Hub in [DualSense #64](https://git.gtahub.st/VGLALALA/vodka-rdna/pulls/64) and [VRAM #65](https://git.gtahub.st/VGLALALA/vodka-rdna/pulls/65). The [VRAM follow-up](followup/README.md) contains four additional patches and isolated D3D12 measurements. It applies on top of the GPU changes in #65. The instructions below cover the original eight patches.
+
+All 1,250 enabled library tests passed when applying the twelve patches together. [View the GPU follow-up diff](https://git.gtahub.st/LSKiller/vodka-rdna/compare/gpu/vram-lifetime...gpu/vram-followup) or [reproduce the measurements](followup/README.md#reproduce).
+
+## Initial review
+
 Eight independent Rust patches for review against **v1.5.0-pre.4.1** at `5564fcdbd3b48e52b9ccdd1167502db2a4d4c854`. Each patch includes a regression test and applies directly to that revision. If you have the first four patches, apply only **05–08**.
 
 | Patch | What changes | Main check |

@@ -1,0 +1,183 @@
+From 33713a94f3da53ae64f6eff6478c13ba08429aba Mon Sep 17 00:00:00 2001
+From: LSKiller <222467431+LSKiller@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 11:42:16 +0100
+Subject: [PATCH 10/12] Revisit unused depth and motion copies after the last
+ list finishes
+
+Sweep late frame inputs without waiting on the pool or the queues. Leave inputs alone during frame generation, XeSS presentation or Frame Warp. Reap finished tag lists even while DLSS generation stays off.
+---
+ crates/larp-gpu/src/dlssfg.rs | 110 +++++++++++++++++++++++++++++++++-
+ crates/larp-gpu/src/host.rs   |   1 +
+ 2 files changed, 108 insertions(+), 3 deletions(-)
+
+diff --git a/crates/larp-gpu/src/dlssfg.rs b/crates/larp-gpu/src/dlssfg.rs
+index c4e35a5..134f31b 100644
+--- a/crates/larp-gpu/src/dlssfg.rs
++++ b/crates/larp-gpu/src/dlssfg.rs
+@@ -803,10 +803,14 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
+     })
+ }
+ 
++fn inputs_wanted() -> bool {
++    generated_each() != 0 || crate::xefg::presents() || crate::framewarp::wants_inputs()
++}
++
+ /// Captures the title thread's camera and consumed-input state before an
+ /// upscaler dispatch is deferred onto a thin-list translator thread.
+ pub(crate) fn snapshot_for_deferred() -> Option<(Option<Camera>, crate::framewarp::ConsumedInput)> {
+-    if generated_each() == 0 && !crate::xefg::presents() && !crate::framewarp::wants_inputs() {
++    if !inputs_wanted() {
+         return None;
+     }
+     Some((
+@@ -819,7 +823,7 @@ pub(crate) fn snapshot_for_deferred() -> Option<(Option<Camera>, crate::framewar
+ /// `title_list`: the frame's depth and motion vectors are copied where the
+ /// dispatch stands, and its camera is read.
+ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
+-    if generated_each() == 0 && !crate::xefg::presents() && !crate::framewarp::wants_inputs() {
++    if !inputs_wanted() {
+         return;
+     }
+     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
+@@ -1796,6 +1800,10 @@ fn give_up(generator: Generator, why: std::fmt::Arguments) {
+     }
+ }
+ 
++fn release_idle<T>(pool: &mut Vec<Arc<T>>) {
++    pool.retain(|copies| Arc::strong_count(copies) > 1);
++}
++
+ /// Inputs gathered so far are let go: no present takes them.
+ fn forget_inputs() {
+     {
+@@ -1804,7 +1812,28 @@ fn forget_inputs() {
+         PENDING_ANY.store(false, Relaxed);
+         *held(&SUBMITTED) = None;
+     }
+-    held(&COPIES).retain(|copies| Arc::strong_count(copies) > 1);
++    release_idle(&mut held(&COPIES));
++}
++
++/// A list can still own its pair at switch-off, or finish recording just
++/// after forget_inputs. Revisit these on the host's once-a-second sweep.
++/// A busy queue or pool can wait for the next sweep. Keep the same lock
++/// order as submitted and never wait on a presentation fence here.
++pub(crate) fn trim_inactive_inputs() {
++    if inputs_wanted() {
++        return;
++    }
++    let Ok(mut pending) = PENDING.try_lock() else { return };
++    let Ok(mut submitted) = SUBMITTED.try_lock() else { return };
++    let Ok(mut pool) = COPIES.try_lock() else { return };
++    if inputs_wanted() {
++        return;
++    }
++    pending.clear();
++    PENDING_ANY.store(false, Relaxed);
++    *submitted = None;
++    drop((pending, submitted));
++    release_idle(&mut pool);
+ }
+ 
+ /// Releases stopped FSR state only after its last submitted list finishes.
+@@ -2507,6 +2536,13 @@ fn streamline_frame(
+         );
+     }
+     if count == 0 {
++        // The last tag list can finish after streamline_off's first reap.
++        // Keep Streamline's own resources and release only completed holds.
++        if let Some(side) = held(&SL_SIDE).as_mut()
++            && !side.retiring.is_empty()
++        {
++            side.reap();
++        }
+         return false;
+     }
+     TITLE_FRAMES.fetch_add(1, Relaxed);
+@@ -3203,6 +3239,74 @@ mod tests {
+     use super::acquire_input_copy;
+     use super::{Arc, COPY_SLOTS, CopySlot, Generator, auto_generator_of, camera_cut, copy_slot, most_for, shows};
+ 
++    #[test]
++    fn idle_sweeps_wait_for_the_last_input_owner() {
++        let mut pool = vec![Arc::new(1), Arc::new(2)];
++        let idle = Arc::downgrade(&pool[0]);
++        let recorded = pool[1].clone();
++        let presenting = recorded.clone();
++        super::release_idle(&mut pool);
++        assert!(idle.upgrade().is_none());
++        assert_eq!(pool.len(), 1);
++        drop(recorded);
++        super::release_idle(&mut pool);
++        assert!(Arc::ptr_eq(&pool[0], &presenting));
++        drop(presenting);
++        super::release_idle(&mut pool);
++        assert!(pool.is_empty());
++    }
++
++    #[test]
++    #[ignore = "requires an isolated D3D12 process with frame generation and Frame Warp off"]
++    fn inactive_sweep_releases_depth_and_vectors_after_the_list_finishes() {
++        use super::{
++            COPIES, GENERATED_EACH, INPUT_REST, Relaxed, forget_inputs, held, input_copies, texture, trim_inactive_inputs,
++        };
++        use crate::hostmem::{Place, Pool, now};
++        use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D};
++        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R32_FLOAT, DXGI_SAMPLE_DESC};
++
++        assert!(!super::inputs_wanted());
++        assert!(held(&COPIES).is_empty());
++        let make = |format| {
++            let desc = D3D12_RESOURCE_DESC {
++                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
++                Width: 1920,
++                Height: 1080,
++                DepthOrArraySize: 1,
++                MipLevels: 1,
++                Format: format,
++                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++                ..Default::default()
++            };
++            texture(&desc, INPUT_REST).expect("D3D12 input")
++        };
++        let depth = make(DXGI_FORMAT_R32_FLOAT);
++        let vectors = make(DXGI_FORMAT_R16G16_FLOAT);
++        let bytes = || now().pools[Pool::FrameGen as usize][Place::Card as usize];
++        let baseline = bytes();
++        let recorded = input_copies(&depth, &vectors).expect("input copies");
++        let allocated = bytes() - baseline;
++        assert!(allocated > 0);
++        forget_inputs();
++        trim_inactive_inputs();
++        assert_eq!(bytes(), baseline + allocated);
++        drop(recorded);
++        // A reactivation before the next sweep must preserve a reusable pair.
++        GENERATED_EACH.store(1, Relaxed);
++        trim_inactive_inputs();
++        GENERATED_EACH.store(0, Relaxed);
++        assert_eq!(bytes(), baseline + allocated);
++        let guard = held(&COPIES);
++        trim_inactive_inputs();
++        assert_eq!(guard.len(), 1);
++        drop(guard);
++        trim_inactive_inputs();
++        assert!(held(&COPIES).is_empty());
++        assert_eq!(bytes(), baseline);
++        eprintln!("1920x1080 depth and motion pair released {allocated} allocation bytes");
++    }
++
+     #[test]
+     fn mvfg_keeps_its_own_most_and_never_shows_on_amds_swap_chain() {
+         assert_eq!(most_for(Generator::Mvfg, crate::mvfg::MOST, 3), 5, "6x, whatever Streamline said");
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 8229efa..1955c2c 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -741,6 +741,7 @@ fn sweep() {
+     crate::drivercache::start();
+     crate::shadow::let_go_idle();
+     crate::heaps::trim_idle_card_spare();
++    crate::dlssfg::trim_inactive_inputs();
+     let finished = finished();
+     crate::shadow::trim_uploads(finished, now);
+     crate::heapfeed::trim_uploads(finished, now);

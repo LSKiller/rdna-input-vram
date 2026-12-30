@@ -1,0 +1,197 @@
+diff --git a/crates/larp-gpu/src/dlssfg.rs b/crates/larp-gpu/src/dlssfg.rs
+index 48bef17d0abe5b7a2678a0254c366b747cd2c935..cdd4ffb081264fea99b90deee1706f35fcf117a8 100644
+--- a/crates/larp-gpu/src/dlssfg.rs
++++ b/crates/larp-gpu/src/dlssfg.rs
+@@ -3181,11 +3181,71 @@ pub(crate) fn report(frames: f64) {
+     );
+ }
+ 
++// Test-only analogue of switch() with no swap chain, pacer or frames to present.
++#[cfg(test)]
++pub(crate) fn control65_set_fsr(on: bool) {
++    if !on {
++        forget_inputs();
++    }
++    GENERATED_EACH.store(u32::from(on), Relaxed);
++    RUNNING.store(if on { Generator::Fsr.index() as u32 + 1 } else { 0 }, Relaxed);
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::acquire_input_copy;
+     use super::{Arc, COPY_SLOTS, CopySlot, Generator, auto_generator_of, camera_cut, copy_slot, most_for, shows};
+ 
++    #[test]
++    #[ignore = "requires an isolated D3D12 process with frame generation and Frame Warp off"]
++    fn control65_inactive_pair_remains_after_last_hold() {
++        use super::{
++            COPIES, INPUT_REST, control65_set_fsr, forget_inputs, held, input_copies, texture,
++        };
++        use crate::hostmem::{Place, Pool, now};
++        use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D};
++        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R32_FLOAT, DXGI_SAMPLE_DESC};
++
++        assert_eq!(super::generated_each(), 0);
++        assert!(!crate::xefg::presents() && !crate::framewarp::wants_inputs());
++        assert!(held(&COPIES).is_empty());
++        let make = |format| {
++            let desc = D3D12_RESOURCE_DESC {
++                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
++                Width: 1920,
++                Height: 1080,
++                DepthOrArraySize: 1,
++                MipLevels: 1,
++                Format: format,
++                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++                ..Default::default()
++            };
++            texture(&desc, INPUT_REST).expect("D3D12 input")
++        };
++        let depth = make(DXGI_FORMAT_R32_FLOAT);
++        let vectors = make(DXGI_FORMAT_R16G16_FLOAT);
++        let bytes = || now().pools[Pool::FrameGen as usize][Place::Card as usize];
++        let baseline = bytes();
++        control65_set_fsr(true);
++        let recorded = input_copies(&depth, &vectors).expect("input copies");
++        let allocated = bytes() - baseline;
++        assert!(allocated > 0);
++        control65_set_fsr(false);
++        assert_eq!(bytes(), baseline + allocated);
++        drop(recorded);
++        // No periodic input trim exists on 317a8ba.
++        let retained = bytes() - baseline;
++        assert_eq!(retained, allocated);
++        let pool = held(&COPIES);
++        assert_eq!(pool.len(), 1);
++        assert_eq!(Arc::strong_count(&pool[0]), 1);
++        drop(pool);
++        eprintln!("control65 1920x1080 depth and motion: baseline={baseline} allocated={allocated} retained={retained}");
++        // Cleanup only. A second stop would find an idle pair.
++        forget_inputs();
++        assert_eq!(bytes(), baseline);
++    }
++
+     #[test]
+     fn mvfg_keeps_its_own_most_and_never_shows_on_amds_swap_chain() {
+         assert_eq!(most_for(Generator::Mvfg, crate::mvfg::MOST, 3), 5, "6x, whatever Streamline said");
+diff --git a/crates/larp-gpu/src/hudless.rs b/crates/larp-gpu/src/hudless.rs
+index 76d822eaf35cdad5d5540631aa1261d446d291aa..b3ecf3c217a570c385f282cf14435de5ed596eb4 100644
+--- a/crates/larp-gpu/src/hudless.rs
++++ b/crates/larp-gpu/src/hudless.rs
+@@ -316,3 +316,66 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
+     }
+     first.map(|c| c.texture)
+ }
++
++#[cfg(test)]
++#[test]
++#[ignore = "run alone on a D3D12 adapter with LARP_FG_HUDLESS enabled"]
++fn control65_hudless_ring_remains_after_fsr_stops() {
++    use crate::dlssfg::control65_set_fsr;
++    use crate::hostmem::{Place, Pool};
++    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC;
++    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
++
++    let host = crate::host::host().expect("D3D12 host");
++    let list = host.new_list().expect("command list");
++    let bytes = || crate::hostmem::now().pools[Pool::FrameGen as usize][Place::Card as usize];
++    let initial = bytes();
++    let desc = D3D12_RESOURCE_DESC {
++        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
++        Width: 1920,
++        Height: 1080,
++        DepthOrArraySize: 1,
++        MipLevels: 1,
++        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
++        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++        ..Default::default()
++    };
++    let source = crate::dlssfg::texture(&desc, D3D12_RESOURCE_STATE_COPY_DEST).unwrap();
++    let baseline = bytes();
++    let one = baseline - initial;
++    assert!(one > 0);
++
++    control65_set_fsr(true);
++    assert!(wanted());
++    // On 317a8ba before_target_draw, not hudless_texture, queues the copy.
++    let capture = || {
++        let id = HUD_NEXT_ID.fetch_add(1, Ordering::Relaxed) + 1;
++        let texture = hudless_texture(&source, id).unwrap();
++        lock(&HUD_PENDING).push(Copied { id, target: source.as_raw() as usize, texture: texture.clone() });
++        (id, texture)
++    };
++    let (first, copy) = capture();
++    list.keep(&copy);
++    list.close();
++    drop(copy);
++    submitted(first);
++    drop(capture());
++    let ring = bytes();
++    assert_eq!(ring, baseline + 4 * one);
++    control65_set_fsr(false);
++    assert!(!wanted());
++    let held = bytes();
++    list.release();
++    let retained = bytes() - baseline;
++    assert_eq!(held, ring);
++    assert_eq!(retained, 4 * one);
++    eprintln!("control65 1920x1080 HUD: baseline={baseline} ring={ring} list_held={held} retained={retained}");
++    // Cleanup also isolates the ring's ownership from both queues.
++    lock(&HUD_PENDING).clear();
++    lock(&HUD_SUBMITTED).clear();
++    assert_eq!(bytes(), ring);
++    drop(lock(&HUD_TEXTURES).take());
++    assert_eq!(bytes(), baseline);
++    drop(source);
++    assert_eq!(bytes(), initial);
++}
+diff --git a/crates/larp-gpu/src/sharpen.rs b/crates/larp-gpu/src/sharpen.rs
+index 242cd70a2b76e89971d68a367b959e66e8291481..bfbdc598a8037f201a808bffede96f12188328cc 100644
+--- a/crates/larp-gpu/src/sharpen.rs
++++ b/crates/larp-gpu/src/sharpen.rs
+@@ -837,6 +837,45 @@ pub(crate) fn report(frames: f64) {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    #[ignore = "requires an isolated D3D12 process for scratch texture accounting"]
++    fn control65_idle_sharpen_target_remains_at_positive_strength() {
++        use crate::hostmem::{Place, Pool, now};
++        let device = &crate::host::host().expect("D3D12 device").device;
++        let pass = pass(device).expect("sharpening pass");
++        let desc = D3D12_RESOURCE_DESC {
++            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
++            Width: 3840,
++            Height: 2160,
++            DepthOrArraySize: 1,
++            MipLevels: 1,
++            Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
++            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++            ..Default::default()
++        };
++        let bytes = || now().pools[Pool::Sharpen as usize][Place::Card as usize];
++        let baseline = bytes();
++        ask(0.5);
++        let recorded = pass.copy(device, &desc, Mode::Nis, true).expect("scratch");
++        let allocated = bytes() - baseline;
++        assert!(allocated > 0);
++        // Exercise the existing present-time hook without rendering frames.
++        for _ in 0..120 {
++            trim_disabled();
++        }
++        assert_eq!(bytes(), baseline + allocated);
++        drop(recorded);
++        trim_disabled();
++        let retained = bytes() - baseline;
++        assert_eq!(retained, allocated);
++        assert!(pass.copy.lock().unwrap().is_some());
++        eprintln!("control65 3840x2160 RGBA16F scratch: baseline={baseline} allocated={allocated} retained={retained}");
++        // Cleanup also checks that explicitly disabling still frees the cache.
++        ask(0.0);
++        trim_disabled();
++        assert_eq!(bytes(), baseline);
++    }
++
+     #[test]
+     fn all_sharpening_shader_variants_compile_cleanly() {
+         use windows::core::s;

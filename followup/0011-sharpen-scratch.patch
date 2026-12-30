@@ -1,0 +1,242 @@
+From 60edd1eeb8014d138235efebc8250b3a3ddb17bc Mon Sep 17 00:00:00 2001
+From: LSKiller <222467431+LSKiller@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 11:42:16 +0100
+Subject: [PATCH 11/12] Retire unused sharpening scratch after 120 title frames
+
+FSR can bypass the external pass while sharpening strength stays positive. Recheck the last use under the cache mutex and drop incompatible cache references before resizing. Recorded lists retain the texture.
+---
+ crates/larp-gpu/src/host.rs    |   4 +-
+ crates/larp-gpu/src/sharpen.rs | 126 +++++++++++++++++++++++++++------
+ 2 files changed, 108 insertions(+), 22 deletions(-)
+
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 1955c2c..1ed97fe 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -16413,8 +16413,8 @@ impl Host {
+         let shot = crate::capture::take_shot();
+         let read_now = shot.is_some() || crate::capture::wanted(frame) || crate::capture::listed(frame);
+         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
+-        // Sharpening turned off: its idle scratch texture goes (#3741).
+-        crate::sharpen::trim_disabled();
++        // Release sharpening scratch when disabled or unused for a while.
++        crate::sharpen::trim_scratch();
+         let xefg = crate::xefg::presents();
+         let dlssfg_t0 = std::time::Instant::now();
+         let dlssfg_presented = !xefg && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, size, size, format, read_now, p.flip_queue.as_ref());
+diff --git a/crates/larp-gpu/src/sharpen.rs b/crates/larp-gpu/src/sharpen.rs
+index 242cd70..e3feba5 100644
+--- a/crates/larp-gpu/src/sharpen.rs
++++ b/crates/larp-gpu/src/sharpen.rs
+@@ -27,7 +27,8 @@
+ //! The upscaler writes directly into our scratch UAV texture (`src`), then
+ //! this pass reads `src` (`SRV`) and writes the sharpened image straight
+ //! into the title's `output` (`UAV`) with zero full-frame copy. The scratch
+-//! texture is dropped once sharpening is turned off ([`trim_disabled`]).
++//! texture is dropped once sharpening is turned off or the pass stays idle
++//! ([`trim_scratch`]).
+ 
+ use std::ffi::c_void;
+ use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
+@@ -79,7 +80,7 @@ impl Mode {
+ /// The strength asked for, 0 (off) to 1, as an `f32`'s bits.
+ static ASKED: AtomicU32 = AtomicU32::new(0);
+ /// Sharpening was turned off: the scratch texture is dropped at the next
+-/// present ([`trim_disabled`]).
++/// present ([`trim_scratch`]).
+ static TRIM_DISABLED: AtomicBool = AtomicBool::new(false);
+ 
+ /// Which sharpening filter is selected (`Mode::Rcas` by default).
+@@ -95,22 +96,33 @@ pub fn ask(strength: f64) {
+     }
+ }
+ 
+-/// Drops the idle scratch texture once sharpening is off, at a present
+-/// (driver work stays out of the settings callback). Lists already recorded
+-/// hold their own references to it (#3741).
+-pub(crate) fn trim_disabled() {
+-    if TRIM_DISABLED.load(Relaxed)
+-        && TRIM_DISABLED.swap(false, AcqRel)
+-        && let Some(Some(pass)) = PASS.get()
+-    {
+-        drop(take_disabled_copy(&ASKED, &pass.copy));
++/// FSR's built-in sharpening bypasses this pass even at positive strength.
++/// Keep its scratch through short gaps, but not a whole session after a switch.
++const SCRATCH_IDLE_FRAMES: u64 = 120;
++
++fn scratch_idle(last_use: u64, frame: u64) -> bool {
++    last_use != 0 && frame.saturating_sub(last_use) >= SCRATCH_IDLE_FRAMES
++}
++
++/// Trim at present, outside the settings callback. Recorded lists hold
++/// their own references to the scratch texture (#3741).
++pub(crate) fn trim_scratch() {
++    let disabled = TRIM_DISABLED.load(Relaxed) && TRIM_DISABLED.swap(false, AcqRel);
++    let Some(Some(pass)) = PASS.get() else { return };
++    let frame = crate::frame::current();
++    if disabled || scratch_idle(pass.last_use.load(Relaxed), frame) {
++        drop(take_unused_copy(&ASKED, &pass.copy, &pass.last_use, frame));
+     }
+ }
+ 
+-fn take_disabled_copy<T>(asked: &AtomicU32, copy: &Mutex<Option<T>>) -> Option<T> {
++fn take_unused_copy<T>(asked: &AtomicU32, copy: &Mutex<Option<T>>, last_use: &AtomicU64, frame: u64) -> Option<T> {
+     let mut copy = copy.lock().unwrap_or_else(|e| e.into_inner());
+-    // Sharpening may have been turned on again while the request waited.
+-    if asked.load(Acquire) == 0 { copy.take() } else { None }
++    // A dispatch may have reused or replaced the texture since the fast check.
++    if asked.load(Acquire) != 0 && !scratch_idle(last_use.load(Relaxed), frame) {
++        return None;
++    }
++    last_use.store(0, Relaxed);
++    copy.take()
+ }
+ 
+ /// The strength asked for, 0 (off) to 1.
+@@ -440,6 +452,8 @@ struct Pass {
+     nis_root: OnceLock<windows::core::Result<ID3D12RootSignature>>,
+     pipelines: [OnceLock<Option<ID3D12PipelineState>>; 6],
+     copy: Mutex<Option<(ID3D12Resource, Mode)>>,
++    /// Last successful scratch use, updated under `copy`. Zero means no cache.
++    last_use: AtomicU64,
+ }
+ 
+ // SAFETY: D3D12 objects are free-threaded.
+@@ -542,6 +556,7 @@ impl Pass {
+                 nis_root: OnceLock::new(),
+                 pipelines: [const { OnceLock::new() }; 6],
+                 copy: Mutex::new(None),
++                last_use: AtomicU64::new(0),
+             })
+         }
+     }
+@@ -606,6 +621,7 @@ impl Pass {
+                     return None;
+                 }
+                 *checked = mode;
++                self.last_use.store(crate::frame::current().max(1), Relaxed);
+                 return Some(c.clone());
+             }
+         }
+@@ -613,6 +629,10 @@ impl Pass {
+             give_up(mode, format!("the output's format {} cannot be read and stored by its shader on this host", desc.Format.0));
+             return None;
+         }
++        // A different size or format cannot reuse this target. Release our
++        // reference before asking the driver for another full-frame allocation.
++        self.last_use.store(0, Relaxed);
++        drop(copy.take());
+         let made_desc = D3D12_RESOURCE_DESC {
+             MipLevels: 1,
+             Alignment: 0,
+@@ -655,6 +675,7 @@ impl Pass {
+             mode.label(),
+         );
+         *copy = Some((made.clone(), mode));
++        self.last_use.store(crate::frame::current().max(1), Relaxed);
+         Some(made)
+     }
+ }
+@@ -872,7 +893,7 @@ mod tests {
+             ask(off);
+             assert_eq!(strength().to_bits(), 0);
+             assert!(TRIM_DISABLED.load(Acquire));
+-            trim_disabled();
++            trim_scratch();
+             assert!(!TRIM_DISABLED.load(Relaxed));
+             ask(off);
+             assert!(!TRIM_DISABLED.load(Relaxed));
+@@ -894,10 +915,12 @@ mod tests {
+         let recorded = Arc::new(1);
+         let weak = Arc::downgrade(&recorded);
+         let cache = Mutex::new(Some((recorded.clone(), Mode::Nis)));
+-        assert!(take_disabled_copy(&asked, &cache).is_none());
++        let last = AtomicU64::new(1);
++        assert!(take_unused_copy(&asked, &cache, &last, 1).is_none());
+         asked.store(0, Release);
+-        drop(take_disabled_copy(&asked, &cache));
++        drop(take_unused_copy(&asked, &cache, &last, 1));
+         assert!(cache.lock().unwrap().is_none());
++        assert_eq!(last.load(Relaxed), 0);
+         // A recorded list's reference outlives the cache's.
+         assert!(weak.upgrade().is_some());
+         drop(recorded);
+@@ -908,12 +931,75 @@ mod tests {
+     fn rapid_off_on_keeps_the_validated_scratch_until_the_next_off() {
+         let asked = AtomicU32::new(0.2f32.to_bits());
+         let cache = Mutex::new(Some((42, Mode::Cas)));
++        let last = AtomicU64::new(1);
+         asked.store(0, Release);
+         asked.store(0.7f32.to_bits(), Release);
+-        assert!(take_disabled_copy(&asked, &cache).is_none());
++        assert!(take_unused_copy(&asked, &cache, &last, 2).is_none());
+         asked.store(0, Release);
+-        assert_eq!(take_disabled_copy(&asked, &cache), Some((42, Mode::Cas)));
+-        assert!(take_disabled_copy(&asked, &cache).is_none());
++        assert_eq!(take_unused_copy(&asked, &cache, &last, 2), Some((42, Mode::Cas)));
++        assert!(take_unused_copy(&asked, &cache, &last, 2).is_none());
++    }
++
++    #[test]
++    fn idle_scratch_expires_at_positive_strength_without_releasing_recorded_lists() {
++        use std::sync::Arc;
++
++        let asked = AtomicU32::new(0.6f32.to_bits());
++        let recorded = Arc::new(42);
++        let weak = Arc::downgrade(&recorded);
++        let cache = Mutex::new(Some((recorded.clone(), Mode::Nis)));
++        let last = AtomicU64::new(10);
++        let deadline = 10 + SCRATCH_IDLE_FRAMES;
++        assert!(take_unused_copy(&asked, &cache, &last, deadline - 1).is_none());
++        drop(take_unused_copy(&asked, &cache, &last, deadline));
++        assert!(cache.lock().unwrap().is_none());
++        assert!(!scratch_idle(last.load(Relaxed), u64::MAX));
++        assert!(weak.upgrade().is_some());
++        drop(recorded);
++        assert!(weak.upgrade().is_none());
++    }
++
++    #[test]
++    fn stale_idle_check_spares_scratch_reused_before_the_cache_lock() {
++        let asked = AtomicU32::new(0.6f32.to_bits());
++        let cache = Mutex::new(Some(42));
++        let last = AtomicU64::new(1);
++        let frame = 1 + SCRATCH_IDLE_FRAMES;
++        assert!(scratch_idle(last.load(Relaxed), frame));
++        last.store(frame + 1, Relaxed);
++        assert!(take_unused_copy(&asked, &cache, &last, frame).is_none());
++        assert_eq!(take_unused_copy(&asked, &cache, &last, frame + 1 + SCRATCH_IDLE_FRAMES), Some(42));
++    }
++
++    #[test]
++    #[ignore = "requires an isolated D3D12 process for scratch texture accounting"]
++    fn idle_sharpen_target_survives_in_a_recorded_list_only() {
++        use crate::hostmem::{Place, Pool, now};
++        let device = &crate::host::host().expect("D3D12 device").device;
++        let pass = pass(device).expect("sharpening pass");
++        let desc = D3D12_RESOURCE_DESC {
++            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
++            Width: 3840,
++            Height: 2160,
++            DepthOrArraySize: 1,
++            MipLevels: 1,
++            Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
++            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++            ..Default::default()
++        };
++        let bytes = || now().pools[Pool::Sharpen as usize][Place::Card as usize];
++        let baseline = bytes();
++        ask(0.5);
++        let recorded = pass.copy(device, &desc, Mode::Nis, true).expect("scratch");
++        let allocated = bytes() - baseline;
++        assert!(allocated > 0);
++        let deadline = pass.last_use.load(Relaxed) + SCRATCH_IDLE_FRAMES;
++        drop(take_unused_copy(&ASKED, &pass.copy, &pass.last_use, deadline));
++        assert!(pass.copy.lock().unwrap().is_none());
++        assert_eq!(bytes(), baseline + allocated);
++        drop(recorded);
++        assert_eq!(bytes(), baseline);
++        eprintln!("3840x2160 RGBA16F scratch released {allocated} allocation bytes");
+     }
+ 
+     #[test]

@@ -1,0 +1,232 @@
+From a7eaac28a1fcedc8bef9ffda5ec1ab42cdfd5db5 Mon Sep 17 00:00:00 2001
+From: LSKiller <222467431+LSKiller@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 11:42:17 +0100
+Subject: [PATCH 12/12] Prune superseded alias layouts at frame start without
+ waiting for a miss
+
+Only signal from reservation changes. Retry busy cache or reservation locks on a later frame and discard obsolete layouts outside both locks. Verify that placed D3D12 resources keep their heaps after pruning.
+---
+ crates/larp-gpu/src/frame.rs    |   1 +
+ crates/larp-gpu/src/poolheap.rs | 132 ++++++++++++++++++++++++++++++--
+ crates/larp-gpu/src/regions.rs  |  29 +++++++
+ 3 files changed, 154 insertions(+), 8 deletions(-)
+
+diff --git a/crates/larp-gpu/src/frame.rs b/crates/larp-gpu/src/frame.rs
+index 8ee07fc..c970025 100644
+--- a/crates/larp-gpu/src/frame.rs
++++ b/crates/larp-gpu/src/frame.rs
+@@ -343,6 +343,7 @@ pub(crate) extern "system" fn wait(
+         // The title's frame as it begins one: the origin event's new token.
+         larp_tracy::frame_mark_named!("title frame (origin event)");
+         crate::host::tick();
++        crate::poolheap::prune_obsolete();
+         crate::cardmem::pressure_tick(frame);
+         crate::stall::start();
+         crate::reflex::submit_begin();
+diff --git a/crates/larp-gpu/src/poolheap.rs b/crates/larp-gpu/src/poolheap.rs
+index 62b4497..56e3003 100644
+--- a/crates/larp-gpu/src/poolheap.rs
++++ b/crates/larp-gpu/src/poolheap.rs
+@@ -154,6 +154,56 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
+     STATE.lock().unwrap_or_else(|e| e.into_inner())
+ }
+ 
++/// A replacement or cut can leave the old layout cached indefinitely if
++/// the title never requests a host copy in the new range.
++static PRUNE_DUE: AtomicBool = AtomicBool::new(false);
++
++/// Called with the reservation table locked. Only signal frame maintenance.
++pub(crate) fn reservations_changed() {
++    PRUNE_DUE.store(true, Release);
++}
++
++/// At frame start, release obsolete cache references even without a layout
++/// miss. Live resources retain their own heap references through [`hold`].
++pub(crate) fn prune_obsolete() {
++    prune_if_due(&PRUNE_DUE, &STATE, crate::regions::try_pool_snapshot);
++}
++
++fn prune_if_due(
++    due: &AtomicBool,
++    cache: &Mutex<Option<State>>,
++    snapshot: impl FnOnce() -> Option<crate::regions::PoolSnapshot>,
++) {
++    // Clear before taking the snapshot so a concurrent change stays pending.
++    if !due.load(Relaxed) || !due.swap(false, Acquire) {
++        return;
++    }
++    let mut guard = match cache.try_lock() {
++        Ok(guard) => guard,
++        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
++        Err(std::sync::TryLockError::WouldBlock) => {
++            due.store(true, Release);
++            return;
++        }
++    };
++    let Some(s) = guard.as_mut() else { return };
++    if s.layouts.is_empty() && s.refused.is_empty() {
++        return;
++    }
++    // As in place(), STATE comes first. A completed rebuild must be judged
++    // against current reservations, never a snapshot taken before the lock.
++    let Some(live) = snapshot() else {
++        due.store(true, Release);
++        return;
++    };
++    let current = |range, placement| placement == live.placement && live.ranges.contains(&range);
++    s.refused.retain(|&(start, end, p)| current((start, end), p));
++    let obsolete: Vec<_> = s.layouts.extract_if(.., |l| !current(l.range, l.placement)).collect();
++    drop(guard);
++    // The final COM release may call into the driver. Neither lock is held.
++    drop(obsolete);
++}
++
+ // Since the start.
+ const LAID_OUT: usize = 0;
+ const PLACED_TEXTURES: usize = 1;
+@@ -1371,16 +1421,77 @@ fn allowed_overlap(common: u64, bytes_a: u64, size_a: u64, bytes_b: u64, size_b:
+ mod alias_policy_tests {
+     use super::*;
+     use crate::cardmem::Figures;
++    use crate::regions::PoolSnapshot;
++
++    fn cached_layout(range: (usize, usize), placement: u64, heap_bytes: u64) -> Layout {
++        Layout { range, placement, heaps: Vec::new(), heap_bytes, places: HashMap::new() }
++    }
++
++    #[test]
++    fn frame_prunes_a_reused_range_without_waiting_for_a_layout_miss() {
++        let range = (0x1000, 0x5000);
++        let cache = Mutex::new(Some(State {
++            layouts: vec![cached_layout(range, 1, 512 << 20)],
++            refused: vec![(range.0, range.1, 1)],
++            ..State::default()
++        }));
++        let due = AtomicBool::new(true);
++        prune_if_due(&due, &cache, || Some(PoolSnapshot { placement: 2, ranges: vec![range] }));
++        assert!(!due.load(Relaxed));
++        let state = cache.into_inner().unwrap().unwrap();
++        assert!(state.layouts.is_empty() && state.refused.is_empty());
++    }
++
++    #[test]
++    fn frame_preserves_a_rebuilt_layout_and_all_current_segments() {
++        let (left, right) = ((0x1000, 0x2000), (0x3000, 0x5000));
++        let cache = Mutex::new(Some(State {
++            layouts: vec![
++                cached_layout(left, 1, 16),
++                cached_layout((left.0, right.1), 2, 32),
++                cached_layout(left, 2, 64),
++                cached_layout(right, 2, 128),
++            ],
++            refused: vec![(left.0, left.1, 1), (left.0, right.1, 2), (right.0, right.1, 2)],
++            ..State::default()
++        }));
++        let due = AtomicBool::new(true);
++        prune_if_due(&due, &cache, || Some(PoolSnapshot { placement: 2, ranges: vec![left, right] }));
++        let state = cache.into_inner().unwrap().unwrap();
++        assert_eq!(state.layouts.iter().map(|l| l.heap_bytes).collect::<Vec<_>>(), [64, 128]);
++        assert_eq!(state.refused, [(right.0, right.1, 2)]);
++    }
++
++    #[test]
++    fn frame_retries_busy_locks_and_keeps_a_concurrent_change_pending() {
++        let range = (0x1000, 0x5000);
++        let cache = Mutex::new(Some(State {
++            layouts: vec![cached_layout(range, 1, 64)],
++            ..State::default()
++        }));
++        let due = AtomicBool::new(false);
++        prune_if_due(&due, &cache, || panic!("idle frame must skip the snapshot"));
++        due.store(true, Release);
++        let busy = cache.lock().unwrap();
++        prune_if_due(&due, &cache, || panic!("busy cache must skip the snapshot"));
++        drop(busy);
++        assert!(due.load(Relaxed));
++        prune_if_due(&due, &cache, || None);
++        assert!(due.load(Relaxed));
++        prune_if_due(&due, &cache, || {
++            due.store(true, Release);
++            Some(PoolSnapshot { placement: 1, ranges: vec![range] })
++        });
++        assert!(due.load(Relaxed));
++        assert_eq!(cache.lock().unwrap().as_ref().unwrap().layouts.len(), 1);
++        prune_if_due(&due, &cache, || Some(PoolSnapshot { placement: 1, ranges: Vec::new() }));
++        assert!(!due.load(Relaxed));
++        assert!(cache.into_inner().unwrap().unwrap().layouts.is_empty());
++    }
+ 
+     #[test]
+     fn alias_sample_sums_every_cached_layout_and_rejects_missing_bytes() {
+-        let layout = |heap_bytes| Layout {
+-            range: (0, 1),
+-            placement: 1,
+-            heaps: Vec::new(),
+-            heap_bytes,
+-            places: HashMap::new(),
+-        };
++        let layout = |heap_bytes| cached_layout((0, 1), 1, heap_bytes);
+         let cache = [layout(2 << 20), layout(3 << 20)];
+         assert_eq!(
+             alias_sample(&cache, 7 << 20, 4),
+@@ -1434,7 +1545,12 @@ mod alias_policy_tests {
+         };
+         let first = place(0);
+         let second = place(1 << 20);
+-        drop(heap);
++        let range = (0, desc.SizeInBytes as usize);
++        let mut layout = cached_layout(range, 1, desc.SizeInBytes);
++        layout.heaps.push(heap);
++        let cache = Mutex::new(Some(State { layouts: vec![layout], ..State::default() }));
++        prune_if_due(&AtomicBool::new(true), &cache, || Some(PoolSnapshot { placement: 2, ranges: vec![range] }));
++        assert!(cache.lock().unwrap().as_ref().unwrap().layouts.is_empty());
+         assert_eq!(sample().unwrap().outside, before.outside + desc.SizeInBytes);
+         drop(first);
+         assert_eq!(sample().unwrap().outside, before.outside + desc.SizeInBytes);
+diff --git a/crates/larp-gpu/src/regions.rs b/crates/larp-gpu/src/regions.rs
+index 9361958..d65e969 100644
+--- a/crates/larp-gpu/src/regions.rs
++++ b/crates/larp-gpu/src/regions.rs
+@@ -986,6 +986,29 @@ pub(crate) fn pool_ranges() -> Vec<(usize, usize)> {
+     OWNED.pool_ranges()
+ }
+ 
++/// One observation of the placement and all remaining segments, including
++/// cuts made by other reservations without a change of placement.
++pub(crate) struct PoolSnapshot {
++    pub(crate) placement: u64,
++    pub(crate) ranges: Vec<(usize, usize)>,
++}
++
++/// Frame maintenance can retry next frame if a reservation is in progress.
++/// Read both fields under the same guard, without re-entering the index.
++pub(crate) fn try_pool_snapshot() -> Option<PoolSnapshot> {
++    let owned = match OWNED.table.try_read() {
++        Ok(guard) => guard,
++        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
++        Err(std::sync::TryLockError::WouldBlock) => return None,
++    };
++    let ranges = match owned.pool_count {
++        0 => Vec::new(),
++        1 => vec![(owned.pool_min, owned.pool_max)],
++        _ => owned.pool_ranges(),
++    };
++    Some(PoolSnapshot { placement: pool_placements(), ranges })
++}
++
+ /// On a layout miss, check the placement and reservation together before
+ /// pruning layouts. A request can have waited behind a newer placement at
+ /// the same address. `own` changes both under the write lock.
+@@ -1287,6 +1310,12 @@ fn own(base: usize, len: usize, kind: u32, flags: u64, protect: u32, title_place
+         owned.recompute_bounds();
+         OWNED.fast.publish(&owned);
+     }
++    // Reusing the exact same addresses still advances POOL_PLACEMENTS.
++    // Only signal here: never take the layout lock or release a heap in
++    // the reservation hook.
++    if changed || (kind, flags, protect) == POOL {
++        crate::poolheap::reservations_changed();
++    }
+ }
+ 
+ /// Rebuilds `snapshot` from `regions` for [`in_execute_read`].
