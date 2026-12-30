@@ -1,0 +1,98 @@
+diff --git a/crates/larp-gpu/src/dlssfg.rs b/crates/larp-gpu/src/dlssfg.rs
+index b8c9c8b8f2f2d707e5729b3053e0f2ea71bf0265..f43e474abf6fdf997fad4f5fff24ec7d76db0087 100644
+--- a/crates/larp-gpu/src/dlssfg.rs
++++ b/crates/larp-gpu/src/dlssfg.rs
+@@ -3351,3 +3351,62 @@ mod tests {
+         assert_eq!(copy_slot(&pool, |&key| key == 0), Some(CopySlot::Replace(last)));
+     }
+ }
++
++#[cfg(test)]
++#[test]
++#[ignore = "requires a fresh D3D12 process and a DXGI composition swap chain"]
++fn control66_streamline_hudless() {
++    use crate::hostmem::{Place, Pool, now};
++    use windows::Win32::Graphics::Direct3D12::{D3D12_COMMAND_QUEUE_DESC, ID3D12CommandQueue};
++    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
++    use windows::Win32::Graphics::Dxgi::{
++        CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
++        DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIFactory2,
++    };
++
++    let host = crate::host::host().expect("D3D12 host");
++    let window = [3840, 2160];
++    let format = DXGI_FORMAT_R8G8B8A8_UNORM;
++    let desc = DXGI_SWAP_CHAIN_DESC1 {
++        Width: 64,
++        Height: 64,
++        Format: format,
++        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++        BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
++        BufferCount: 2,
++        SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
++        ..Default::default()
++    };
++    // SAFETY: private composition swap chain, never displayed or presented.
++    let chain = unsafe {
++        let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
++        let queue: ID3D12CommandQueue = host.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
++            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
++            ..Default::default()
++        }).unwrap();
++        factory.CreateSwapChainForComposition(&queue, &desc, None).unwrap().cast::<IDXGISwapChain3>().unwrap()
++    };
++    let mut side = Presenting::new(host, &chain, (window, format)).unwrap();
++    let bytes = || now().pools[Pool::FrameGen as usize][Place::Card as usize];
++    let base = bytes();
++    let direct = side.pictures_for(window, format, 0, &[], None).unwrap().kept.clone();
++    let single = bytes() - base;
++    assert!(single > 0);
++    // Model Streamline's copy on the presentation list with a real D3D12 copy.
++    let dst = texture(&describe(&direct).0, D3D12_RESOURCE_STATE_COPY_DEST).unwrap();
++    let other = direct.clone();
++    assert!(side.run(host, false, |list| {
++        // SAFETY: identical resource descriptions, valid source/destination states.
++        unsafe { list.CopyResource(&dst, &direct) };
++    }));
++    side.retire(Box::new((direct, dst)));
++    assert!(side.wait());
++    side.reap();
++    assert_eq!(bytes(), base + single);
++    *held(&SL_SIDE) = Some(side);
++    streamline_off();
++    assert_eq!(bytes(), base + single, "the host may hold a copy independently");
++    drop(other);
++    assert_eq!(bytes(), base + single);
++    eprintln!("4K RGBA8 copy on #66: cached={single} off={}", bytes() - base);
++}
+diff --git a/crates/larp-gpu/src/heaps.rs b/crates/larp-gpu/src/heaps.rs
+index 02857f355889f75f4f0c207197ffebdb8e88921f..15bde0180cabcf521362bdce2603b0ba68661296 100644
+--- a/crates/larp-gpu/src/heaps.rs
++++ b/crates/larp-gpu/src/heaps.rs
+@@ -1699,3 +1699,26 @@ pub(crate) fn counts() -> [u64; 5] {
+         COUNT[2].load(Ordering::Relaxed),
+     ]
+ }
++
++#[cfg(test)]
++#[test]
++#[ignore = "requires a fresh process, default tile settings, a 10+ GiB D3D12 adapter and 1 GiB of local headroom"]
++fn control66_fixed_tile_spare() {
++    // A cap below the reserve forces a deterministic post-allocation refusal.
++    crate::cardmem::ask(Some(256 << 20));
++    let host = crate::host::host().expect("D3D12 host");
++    let dedicated = host.adapter_memory();
++    assert!(large_tile_heaps_enabled() && dedicated >= SMALL_CARD);
++    let kind = Kind::CardTilesFixed;
++    let block = fixed_tile_heap_size();
++    assert_eq!(block, LARGE_FIXED_TILE_HEAP);
++    let memory = host.video_memory();
++    assert!(memory.is_some_and(|[budget, used, ..]| budget.saturating_sub(used) > (1 << 30)));
++    assert!(pools()[kind as usize].heaps.iter().flatten().next().is_none());
++    assert!(card_tile_spare_wanted(dedicated, 0, 0, false, memory, true));
++    let spare = grow_sized(&host.device, kind, 0, block, Purpose::CardTileSpare);
++    assert!(spare.is_some());
++    let bytes = pools()[kind as usize].heaps.iter().flatten().map(|h| h.size).sum::<u64>();
++    assert_eq!(bytes, block);
++    eprintln!("uncapped DXGI check on #66 kept {bytes} speculative bytes");
++}

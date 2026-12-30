@@ -1,0 +1,189 @@
+From b6b0acd8fff410cc6c47c0c0268011e54a98d2db Mon Sep 17 00:00:00 2001
+From: LSKiller <222467431+LSKiller@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 12:16:34 +0100
+Subject: [PATCH 15/16] Trim cold frame input sizes while generation remains
+ active
+
+Age each pair on successful acquisition. On the existing maintenance sweep, release at most one obsolete size after 120 title frames without reuse. Preserve recent or busy pairs and every slot matching the current size. Drop the resources outside the pool lock.
+---
+ crates/larp-gpu/src/dlssfg.rs | 129 +++++++++++++++++++++++++++++++++-
+ 1 file changed, 127 insertions(+), 2 deletions(-)
+
+diff --git a/crates/larp-gpu/src/dlssfg.rs b/crates/larp-gpu/src/dlssfg.rs
+index d190fb6..c260ec9 100644
+--- a/crates/larp-gpu/src/dlssfg.rs
++++ b/crates/larp-gpu/src/dlssfg.rs
+@@ -644,6 +644,7 @@ struct InputCopies {
+     depth: ID3D12Resource,
+     vectors: ID3D12Resource,
+     made_for: [D3D12_RESOURCE_DESC; 2],
++    last_use: AtomicU64,
+ }
+ 
+ /// A frame's inputs, from its dispatch to its present.
+@@ -787,11 +788,12 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
+     };
+     let made_for = [like(depth_desc), like(vectors_desc)];
+     let mut pool = held(&COPIES);
+-    acquire_input_copy(&mut pool, |copies| copies.made_for == made_for, || {
++    let pair = acquire_input_copy(&mut pool, |copies| copies.made_for == made_for, || {
+         let made = InputCopies {
+             depth: texture(&made_for[0], INPUT_REST)?,
+             vectors: texture(&made_for[1], INPUT_REST)?,
+             made_for,
++            last_use: AtomicU64::new(0),
+         };
+         COPIES_MADE.fetch_add(1, Relaxed);
+         tracing::debug!(
+@@ -800,7 +802,10 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
+             "frame generation: copies of the frame's depth and motion vectors made"
+         );
+         Some(made)
+-    })
++    })?;
++    // Serialized with the sweep by COPIES, including on an idle-slot hit.
++    pair.last_use.store(crate::frame::current(), Relaxed);
++    Some(pair)
+ }
+ 
+ fn inputs_wanted() -> bool {
+@@ -1818,12 +1823,48 @@ fn forget_inputs() {
+     release_idle(&mut held(&COPIES));
+ }
+ 
++/// A late list may return its old pair after the new resolution already
++/// has enough reusable slots. Give changing sizes two seconds at 60 fps.
++const INPUT_IDLE_FRAMES: u64 = 120;
++
++fn cold_input_slot<T>(
++    pool: &[Arc<T>],
++    frame: u64,
++    last: impl Fn(&T) -> u64,
++    same_shape: impl Fn(&T, &T) -> bool,
++) -> Option<usize> {
++    let current = pool.iter().max_by_key(|p| last(p))?;
++    if frame.checked_sub(last(current))? >= INPUT_IDLE_FRAMES {
++        return None; // No recent request to tell which size is still needed.
++    }
++    pool.iter().position(|p| {
++        Arc::strong_count(p) == 1
++            && frame.saturating_sub(last(p)) >= INPUT_IDLE_FRAMES
++            && !same_shape(p, current)
++    })
++}
++
++/// Release at most one obsolete pair per sweep, outside the pool lock.
++fn trim_old_input_size(frame: u64) {
++    let Ok(mut pool) = COPIES.try_lock() else { return };
++    let slot = cold_input_slot(
++        &pool,
++        frame,
++        |p| p.last_use.load(Relaxed),
++        |a, b| a.made_for == b.made_for,
++    );
++    let retired = slot.map(|index| pool.swap_remove(index));
++    drop(pool);
++    drop(retired);
++}
++
+ /// A list can still own its pair at switch-off, or finish recording just
+ /// after forget_inputs. Revisit these on the host's once-a-second sweep.
+ /// A busy queue or pool can wait for the next sweep. Keep the same lock
+ /// order as submitted and never wait on a presentation fence here.
+ pub(crate) fn trim_inactive_inputs() {
+     if inputs_wanted() {
++        trim_old_input_size(crate::frame::current());
+         return;
+     }
+     let Ok(mut pending) = PENDING.try_lock() else { return };
+@@ -3250,6 +3291,90 @@ mod tests {
+     use super::acquire_input_copy;
+     use super::{Arc, COPY_SLOTS, CopySlot, Generator, auto_generator_of, camera_cut, copy_slot, most_for, shows};
+ 
++    #[test]
++    #[ignore = "requires an isolated D3D12 process with frame generation and Frame Warp off"]
++    fn active_generation_reclaims_only_cold_old_sizes() {
++        use super::{
++            COPIES, GENERATED_EACH, INPUT_REST, Relaxed, held, input_copies, inputs_wanted, texture,
++            trim_inactive_inputs, trim_old_input_size,
++        };
++        use crate::hostmem::{Place, Pool, now};
++        use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D};
++        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R32_FLOAT, DXGI_SAMPLE_DESC};
++
++        assert!(!inputs_wanted());
++        assert!(held(&COPIES).is_empty());
++        let source = |w, h, format| {
++            texture(&D3D12_RESOURCE_DESC {
++                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
++                Width: w,
++                Height: h,
++                DepthOrArraySize: 1,
++                MipLevels: 1,
++                Format: format,
++                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++                ..Default::default()
++            }, INPUT_REST).expect("D3D12 input")
++        };
++        let depth = source(1920, 1080, DXGI_FORMAT_R32_FLOAT);
++        let motion = source(1920, 1080, DXGI_FORMAT_R16G16_FLOAT);
++        let new_depth = source(1280, 720, DXGI_FORMAT_R32_FLOAT);
++        let new_motion = source(1280, 720, DXGI_FORMAT_R16G16_FLOAT);
++        let bytes = || now().pools[Pool::FrameGen as usize][Place::Card as usize];
++        let base = bytes();
++        GENERATED_EACH.store(1, Relaxed);
++        let a = input_copies(&depth, &motion).unwrap();
++        let pair = bytes() - base;
++        let b = input_copies(&depth, &motion).unwrap();
++        let recorded = input_copies(&depth, &motion).unwrap();
++        assert_eq!(bytes(), base + pair * 3);
++        let current = input_copies(&new_depth, &new_motion).unwrap();
++        let small = bytes() - base - pair * 3;
++        assert!(small > 0 && pair > small);
++        let active = Arc::downgrade(&current);
++        drop((a, b, current));
++        let start = crate::frame::current();
++        for i in 1..=600 {
++            let c = input_copies(&new_depth, &new_motion).unwrap();
++            assert!(Arc::ptr_eq(&active.upgrade().unwrap(), &c));
++            // Advance the use stamp without driving the title clock in a device test.
++            c.last_use.store(start + i, Relaxed);
++            if i % 60 == 0 {
++                trim_old_input_size(start + i);
++                let held_pairs = if i < 120 { 3 } else if i < 180 { 2 } else { 1 };
++                assert_eq!(bytes(), base + pair * held_pairs + small);
++            }
++        }
++        drop(recorded);
++        let guard = held(&COPIES);
++        trim_old_input_size(start + 601); // Must not wait on a recording thread.
++        assert_eq!(guard.len(), 2);
++        drop(guard);
++        trim_old_input_size(start + 602);
++        assert_eq!(bytes(), base + small);
++        assert!(active.upgrade().is_some());
++        eprintln!("old sizes released={} current={} bytes", pair * 3, small);
++        GENERATED_EACH.store(0, Relaxed);
++        trim_inactive_inputs();
++        assert_eq!(bytes(), base);
++    }
++
++    #[test]
++    fn active_sweep_only_selects_cold_idle_pairs_of_another_shape() {
++        use super::{INPUT_IDLE_FRAMES as IDLE, cold_input_slot};
++        let now = IDLE + 7;
++        let old = Arc::new((1, 7));
++        let pool = vec![old.clone(), Arc::new((2, 0)), Arc::new((1, 8)), Arc::new((2, now))];
++        let pick = |frame| cold_input_slot(&pool, frame, |p| p.1, |a, b| a.0 == b.0);
++        assert_eq!(pick(now), None); // The only expired mismatch is held.
++        drop(old);
++        assert_eq!(pick(now), Some(0));
++        assert_eq!(pick(now - 1), None); // A frame sampled before the latest request.
++        assert_eq!(pick(now + IDLE), None); // No recent size.
++        let alternating = [Arc::new((1, 1)), Arc::new((2, IDLE))];
++        assert_eq!(cold_input_slot(&alternating, IDLE, |p| p.1, |a, b| a.0 == b.0), None);
++    }
++
+     #[test]
+     fn idle_sweeps_wait_for_the_last_input_owner() {
+         let mut pool = vec![Arc::new(1), Arc::new(2)];

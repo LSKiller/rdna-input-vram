@@ -1,0 +1,187 @@
+From bf792d72cb1adfc9bec2ac9999cb7143d1fb618e Mon Sep 17 00:00:00 2001
+From: LSKiller <222467431+LSKiller@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 12:05:19 +0100
+Subject: [PATCH 13/16] Release layer-owned Streamline tag images on stop and
+ resize
+
+Retain the per-list and presentation references until their normal release. Keep the optional stretch target beside the direct copy so both follow the same explicit shutdown path. Exercise the transition with real copies and a private DXGI composition swap chain.
+---
+ crates/larp-gpu/src/dlssfg.rs | 115 ++++++++++++++++++++++++++++++----
+ 1 file changed, 104 insertions(+), 11 deletions(-)
+
+diff --git a/crates/larp-gpu/src/dlssfg.rs b/crates/larp-gpu/src/dlssfg.rs
+index 134f31b..d190fb6 100644
+--- a/crates/larp-gpu/src/dlssfg.rs
++++ b/crates/larp-gpu/src/dlssfg.rs
+@@ -1254,6 +1254,8 @@ struct Presenting {
+     sent: u64,
+     lists: Vec<OwnList>,
+     pictures: Option<Arc<Pictures>>,
++    /// The render target used when a Streamline tag needs stretching.
++    sl_stretched: Option<(ID3D12Resource, [u32; 2], DXGI_FORMAT)>,
+     feature: Option<Arc<Feature>>,
+     /// What a feature that could not be made was asked for: not asked again.
+     refused: Option<Made>,
+@@ -1355,6 +1357,7 @@ impl Presenting {
+             sent: 0,
+             lists: Vec::new(),
+             pictures: None,
++            sl_stretched: None,
+             feature: None,
+             refused: None,
+             retiring: Vec::new(),
+@@ -2456,15 +2459,25 @@ static SL_EACH: AtomicU32 = AtomicU32::new(0);
+ static SL_EARLIER: Mutex<Option<View>> = Mutex::new(None);
+ static SL_SIDE: Mutex<Option<Presenting>> = Mutex::new(None);
+ 
+-/// Streamline's frame generation off, its resources kept.
++/// Drop only the layer's cached tag images. Streamline copies the tags on
++/// our list (ONLY_VALID_NOW). Each submitted list retains its image through
++/// retire(), and the host holds its own reference to any warped copy.
++fn clear_tag_images(side: &mut Presenting) {
++    side.pictures = None;
++    side.sl_stretched = None;
++    side.reap();
++}
++
++/// Turn off DLSS-G. Streamline keeps its own internal resources.
+ fn streamline_off() {
+     crate::streamline::dlssg(false, 1);
+     SL_EACH.store(0, Relaxed);
+     GENERATED_EACH.store(0, Relaxed);
+     set_running(None);
+     if let Some(side) = held(&SL_SIDE).as_mut() {
+-        side.reap();
++        clear_tag_images(side);
+     }
++    *held(&SL_WARPED) = None;
+     forget_inputs();
+     *held(&SL_EARLIER) = None;
+     tracing::info!("DLSS frame generation: off; the title's frames are presented as they are");
+@@ -2474,11 +2487,9 @@ fn streamline_off() {
+ /// stretched to the window: a render target of the window's size and
+ /// format, in [`PICTURE_REST`] between uses, made again when either changes.
+ fn sl_stretched(side: &mut Presenting, window: [u32; 2], format: DXGI_FORMAT) -> Option<ID3D12Resource> {
+-    static MADE: Mutex<Option<(ID3D12Resource, [u32; 2], i32)>> = Mutex::new(None);
+-    let mut made = held(&MADE);
+-    if let Some((t, w, f)) = made.as_ref()
++    if let Some((t, w, f)) = side.sl_stretched.as_ref()
+         && *w == window
+-        && *f == format.0
++        && *f == format
+     {
+         return Some(t.clone());
+     }
+@@ -2493,11 +2504,9 @@ fn sl_stretched(side: &mut Presenting, window: [u32; 2], format: DXGI_FORMAT) ->
+         Flags: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+         ..Default::default()
+     };
++    side.sl_stretched = None;
+     let t = texture(&desc, PICTURE_REST)?;
+-    // The one made before may still be read by lists in flight.
+-    if let Some((old, _, _)) = made.replace((t.clone(), window, format.0)) {
+-        side.retire(Box::new(old));
+-    }
++    side.sl_stretched = Some((t.clone(), window, format));
+     Some(t)
+ }
+ 
+@@ -2862,9 +2871,11 @@ pub(crate) fn before_resize() -> bool {
+         // on); the next frame with inputs turns it on again.
+         crate::streamline::resizing();
+         *held(&SL_EARLIER) = None;
+-        if let Some(p) = held(&SL_SIDE).as_ref() {
++        if let Some(p) = held(&SL_SIDE).as_mut() {
+             p.wait();
++            clear_tag_images(p);
+         }
++        *held(&SL_WARPED) = None;
+     }
+     let mut presenting = held(&PRESENTING);
+     let Some(p) = presenting.as_mut() else { return true };
+@@ -3394,3 +3405,85 @@ mod tests {
+         assert!(pool.iter().any(|slot| Arc::ptr_eq(slot, &new)));
+     }
+ }
++
++#[cfg(test)]
++#[test]
++#[ignore = "requires a fresh D3D12 process and a DXGI composition swap chain"]
++fn streamline_off_releases_only_finished_tag_images() {
++    use crate::hostmem::{Place, Pool, now};
++    use windows::Win32::Graphics::Direct3D12::{D3D12_COMMAND_QUEUE_DESC, ID3D12CommandQueue};
++    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
++    use windows::Win32::Graphics::Dxgi::{
++        CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
++        DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIFactory2,
++    };
++
++    let host = crate::host::host().expect("D3D12 host");
++    let window = [3840, 2160];
++    let format = DXGI_FORMAT_R8G8B8A8_UNORM;
++    let desc = DXGI_SWAP_CHAIN_DESC1 {
++        Width: 64,
++        Height: 64,
++        Format: format,
++        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++        BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
++        BufferCount: 2,
++        SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
++        ..Default::default()
++    };
++    // SAFETY: private composition swap chain, never displayed or presented.
++    let chain = unsafe {
++        let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
++        let queue: ID3D12CommandQueue = host.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
++            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
++            ..Default::default()
++        }).unwrap();
++        factory.CreateSwapChainForComposition(&queue, &desc, None).unwrap().cast::<IDXGISwapChain3>().unwrap()
++    };
++    let mut side = Presenting::new(host, &chain, (window, format)).unwrap();
++    let bytes = || now().pools[Pool::FrameGen as usize][Place::Card as usize];
++    let base = bytes();
++    let direct = side.pictures_for(window, format, 0, &[], None).unwrap().kept.clone();
++    let single = bytes() - base;
++    assert!(single > 0);
++    // Model Streamline's copy on the presentation list with a real D3D12 copy.
++    let dst = texture(&describe(&direct).0, D3D12_RESOURCE_STATE_COPY_DEST).unwrap();
++    let other = direct.clone();
++    assert!(side.run(host, false, |list| {
++        // SAFETY: identical resource descriptions, valid source/destination states.
++        unsafe { list.CopyResource(&dst, &direct) };
++    }));
++    side.retire(Box::new((direct, dst)));
++    assert!(side.wait());
++    side.reap();
++    assert_eq!(bytes(), base + single);
++    *held(&SL_SIDE) = Some(side);
++    streamline_off();
++    assert_eq!(bytes(), base + single, "the host may hold a copy independently");
++    drop(other);
++    assert_eq!(bytes(), base);
++    eprintln!("4K RGBA8 copy: cached={single} off={}", bytes() - base);
++
++    // Check an immediate restart and the optional stretch path separately.
++    let mut slot = held(&SL_SIDE);
++    let p = slot.as_mut().unwrap();
++    let stretched = sl_stretched(p, window, format).unwrap();
++    assert_eq!(stretched, sl_stretched(p, window, format).unwrap());
++    assert!(bytes() > base);
++    drop(stretched);
++    clear_tag_images(p);
++    assert_eq!(bytes(), base);
++    let resized = [1280, 720];
++    let direct = p.pictures_for(resized, format, 0, &[], None).unwrap().kept.clone();
++    let dst = texture(&describe(&direct).0, D3D12_RESOURCE_STATE_COPY_DEST).unwrap();
++    assert!(p.run(host, false, |list| {
++        // SAFETY: identical resource descriptions, valid source/destination states.
++        unsafe { list.CopyResource(&dst, &direct) };
++    }));
++    p.retire(Box::new((direct, dst)));
++    clear_tag_images(p);
++    assert!(p.pictures.is_none());
++    assert!(p.wait());
++    p.reap();
++    assert_eq!(bytes(), base);
++}

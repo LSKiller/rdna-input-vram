@@ -12,6 +12,10 @@ The [individual follow-up patches 09–12](followup/README.md) remain available 
 
 A separate integration run merged the published branches for #66, #65 and #64 (tree `40289a7a13d96ec41e07e40d82c0ed7e05609a74`). All 1,250 enabled tests passed again across the GPU, HLE and overlay libraries, plus 11 opt-in GPU tests in isolated processes. In-game measurements and physical controller checks remain open.
 
+## Further VRAM experiments
+
+[Experiments 13–16 and hardware checks](streaming/README.md) cover Streamline tag images, speculative ray tracing heaps, old depth and motion sizes, and the admission of optional copies during texture streaming. These four patches are separate from the open reviews. Each includes a regression test. The baseline comparisons use real D3D12 resources on a Radeon RX 9070 XT and controlled inputs.
+
 ## Initial review
 
 Eight independent Rust patches for review against **v1.5.0-pre.4.1** at `5564fcdbd3b48e52b9ccdd1167502db2a4d4c854`. Each patch includes a regression test and applies directly to that revision. If you have the first four patches, apply only **05–08**.

@@ -1,0 +1,261 @@
+From 5d7bf5981cf465c01ac9f7e8f1fab3d065944617 Mon Sep 17 00:00:00 2001
+From: LSKiller <222467431+LSKiller@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 12:19:27 +0100
+Subject: [PATCH 16/16] Count texture heap growth in optional copy placement
+
+Subtract net local texture heap growth from the same sample used for copy admission and promotion. Read allocator counters without asking DXGI for another budget on the title thread. Declining heap size cannot refund another placement.
+---
+ crates/larp-gpu/d3d12ma/D3D12MemAlloc.cpp |   8 ++
+ crates/larp-gpu/d3d12ma/D3D12MemAlloc.h   |   3 +
+ crates/larp-gpu/d3d12ma/shim.cpp          |   5 +
+ crates/larp-gpu/src/cardmem.rs            | 121 ++++++++++++++++++++--
+ crates/larp-gpu/src/texheap.rs            |  10 ++
+ 5 files changed, 136 insertions(+), 11 deletions(-)
+
+diff --git a/crates/larp-gpu/d3d12ma/D3D12MemAlloc.cpp b/crates/larp-gpu/d3d12ma/D3D12MemAlloc.cpp
+index 8b8a20b..f7de6cc 100644
+--- a/crates/larp-gpu/d3d12ma/D3D12MemAlloc.cpp
++++ b/crates/larp-gpu/d3d12ma/D3D12MemAlloc.cpp
+@@ -10519,6 +10519,14 @@ void Allocator::GetBudget(Budget* pLocalBudget, Budget* pNonLocalBudget)
+     m_Pimpl->GetBudget(pLocalBudget, pNonLocalBudget);
+ }
+ 
++// Larp: the same atomic block count in bytes as the local GetBudget statistics.
++UINT64 Allocator::GetLocalBlockBytes() const
++{
++    Statistics stats = {};
++    m_Pimpl->m_Budget.GetStatistics(stats, DXGI_MEMORY_SEGMENT_GROUP_LOCAL_COPY);
++    return stats.BlockBytes;
++}
++
+ void Allocator::CalculateStatistics(TotalStatistics* pStats)
+ {
+     D3D12MA_ASSERT(pStats);
+diff --git a/crates/larp-gpu/d3d12ma/D3D12MemAlloc.h b/crates/larp-gpu/d3d12ma/D3D12MemAlloc.h
+index 465678c..a9efca3 100644
+--- a/crates/larp-gpu/d3d12ma/D3D12MemAlloc.h
++++ b/crates/larp-gpu/d3d12ma/D3D12MemAlloc.h
+@@ -1493,6 +1493,9 @@ public:
+     */
+     void GetBudget(Budget* pLocalBudget, Budget* pNonLocalBudget);
+ 
++    // Larp: allocator counters only. No driver budget query on the title thread.
++    UINT64 GetLocalBlockBytes() const;
++
+     /** \brief Retrieves statistics from current state of the allocator.
+ 
+     This function is called "calculate" not "get" because it has to traverse all
+diff --git a/crates/larp-gpu/d3d12ma/shim.cpp b/crates/larp-gpu/d3d12ma/shim.cpp
+index c7f6fb9..df26970 100644
+--- a/crates/larp-gpu/d3d12ma/shim.cpp
++++ b/crates/larp-gpu/d3d12ma/shim.cpp
+@@ -440,6 +440,11 @@ extern "C" void larp_d3d12ma_bytes(Heaps* heaps, UINT64* all, UINT64* taken) {
+     *taken = own.Stats.AllocationBytes;
+ }
+ 
++// The copy budget only needs the allocator's current local heap size.
++extern "C" UINT64 larp_d3d12ma_local_block_bytes(Heaps* heaps) {
++    return heaps->allocator->GetLocalBlockBytes();
++}
++
+ // Where `texture`'s piece lies: its heap (as a number; 0 for a texture with a heap of its own or not
+ // placed here), the bytes taken in that heap, and the heap's size. (LarpCity PR #5691.)
+ extern "C" void larp_d3d12ma_where(Heaps* heaps, ID3D12Resource* texture, UINT64* heap, UINT64* taken, UINT64* size) {
+diff --git a/crates/larp-gpu/src/cardmem.rs b/crates/larp-gpu/src/cardmem.rs
+index b65b2e5..8f82576 100644
+--- a/crates/larp-gpu/src/cardmem.rs
++++ b/crates/larp-gpu/src/cardmem.rs
+@@ -568,7 +568,7 @@ pub fn texture_drop_status() -> String {
+ pub(crate) fn may_grow(bytes: u64) -> bool {
+     let (Some(f), at_look, placed) = look() else { return true };
+     let placed = if crate::perf_flags::grow_counts_copies() { placed } else { 0 };
+-    let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(at_look));
++    let grown = crate::texheap::local_block_bytes().saturating_sub(at_look);
+     growth_fits(f, placed, grown, bytes)
+ }
+ 
+@@ -581,21 +581,40 @@ fn growth_fits(f: Figures, placed: u64, grown: u64, bytes: u64) -> bool {
+ /// under four fifths of the budget ([`placement_cap`]). Copies are made as
+ /// the world loads, before its textures and targets are on the card: the
+ /// fifth is theirs.
+-/// With no figures, it may. What was allowed since the frame's look is
+-/// counted with the use: a load makes many copies between two looks.
++/// With no figures, it may. Account for copies and streamed texture heap
++/// growth since the same sample. Reusing an existing heap costs no extra room.
+ pub(crate) fn may_place(bytes: u64) -> bool {
+     let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+     refresh_look(&mut look);
+-    let Some(f) = look.figures else { return true };
+-    if bytes > placement_room_since(f, look.placed, upscaler_on()) {
+-        return false;
++    look.admit_copy(bytes)
++}
++
++impl Look {
++    fn admit_copy(&mut self, bytes: u64) -> bool {
++        let Some(room) = self.copy_room() else { return true };
++        if bytes > room {
++            return false;
++        }
++        self.placed += bytes;
++        true
++    }
++
++    fn copy_room(&self) -> Option<u64> {
++        let f = self.figures?;
++        let current = crate::texheap::local_block_bytes();
++        let growth = growth_since(self.heaps, current, self.placed);
++        Some(placement_room_since(f, growth, upscaler_on()))
+     }
+-    look.placed += bytes;
+-    true
+ }
+ 
+-fn placement_room_since(f: Figures, placed: u64, upscaler: bool) -> u64 {
+-    placement_cap(f.budget, upscaler).saturating_sub(f.used.saturating_add(placed))
++// Releasing heaps cannot raise room beyond the last usage sample or
++// refund any copies admitted since then. DXGI will confirm it next time.
++fn growth_since(at_sample: u64, current: u64, placed: u64) -> u64 {
++    current.saturating_sub(at_sample).saturating_add(placed)
++}
++
++fn placement_room_since(f: Figures, growth: u64, upscaler: bool) -> u64 {
++    placement_cap(f.budget, upscaler).saturating_sub(f.used.saturating_add(growth))
+ }
+ 
+ /// What the copies leave on a card under [`SHARE_UNDER`] for Ray
+@@ -637,7 +656,7 @@ fn takes_room(rr: bool, generated: u32, xess_presents: bool, nr: bool) -> bool {
+ fn placement_room() -> u64 {
+     let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+     refresh_look(&mut look);
+-    look.figures.map_or(0, |f| placement_room_since(f, look.placed, upscaler_on()))
++    look.copy_room().unwrap_or(0)
+ }
+ 
+ /// Whether the host copies of the title's alias pool share memory as the
+@@ -810,6 +829,31 @@ mod tests {
+     /// A Series S-like budget: what the system gives an 8 GB card.
+     const EIGHT_GB_BUDGET: u64 = 71 * GIB / 10;
+ 
++    #[test]
++    fn copies_and_texture_heaps_share_one_sample_without_refunding_old_bytes() {
++        let placed = 8 << 20;
++        let heaps = 256 << 20;
++        let block = 64 << 20;
++        assert_eq!(growth_since(heaps, heaps, placed), placed);
++        assert_eq!(growth_since(heaps, heaps - block, placed), placed);
++        assert_eq!(growth_since(heaps, heaps + block, placed), placed + block);
++        assert_eq!(growth_since(0, u64::MAX, placed), u64::MAX);
++        let f = Figures { budget: 8 * GIB, system: 8 * GIB, used: 4 * GIB };
++        for upscaler in [false, true] {
++            let before = placement_room_since(f, placed, upscaler);
++            assert_eq!(placement_room_since(f, placed + block, upscaler), before - block);
++            assert_eq!(placement_room_since(f, u64::MAX, upscaler), 0);
++        }
++    }
++
++    #[test]
++    fn no_budget_sample_keeps_placements_unbounded_and_promotions_off() {
++        let mut look = Look { frame: 0, at: None, figures: None, heaps: 0, placed: 0 };
++        assert_eq!(look.copy_room(), None);
++        assert!(look.admit_copy(GIB));
++        assert_eq!(look.placed, 0);
++    }
++
+     #[test]
+     fn texture_growth_counts_copies_admitted_since_the_sample() {
+         let f = Figures { budget: 8 * GIB, system: 8 * GIB, used: 6 * GIB };
+@@ -1016,3 +1060,58 @@ mod tests {
+         assert!(p.bounces <= MOST_BOUNCES);
+     }
+ }
++
++#[cfg(test)]
++#[test]
++#[ignore = "requires a fresh D3D12 process for texture heap and placement accounting"]
++fn copy_room_charges_heap_growth_once() {
++    use windows::Win32::Graphics::Direct3D12::{
++        D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_STATE_COMMON,
++    };
++    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
++
++    let host = crate::host::host().expect("D3D12 host");
++    let desc = D3D12_RESOURCE_DESC {
++        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
++        Width: 512,
++        Height: 512,
++        DepthOrArraySize: 1,
++        MipLevels: 1,
++        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
++        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++        ..Default::default()
++    };
++    let make = || crate::texheap::texture(host, &desc, D3D12_RESOURCE_STATE_COMMON).unwrap();
++    let heap_bytes = || crate::texheap::bytes().map_or(0, |[blocks, _]| blocks);
++    let at_sample = heap_bytes();
++    let first = make();
++    let grown = heap_bytes() - at_sample;
++    assert!(grown >= 2 * first.1);
++    let second = make();
++    assert_eq!(heap_bytes() - at_sample, grown, "the second piece fits in the same heap");
++
++    // Keep allocation sizes real but make the budget edge deterministic.
++    let budget = 8u64 << 30;
++    let placed = 1 << 20;
++    let available = 2 << 20;
++    let used = placement_cap(budget, upscaler_on()) - placed - grown - available;
++    let sample = |heaps| Look {
++        frame: 0,
++        at: None,
++        figures: Some(Figures { budget, system: budget, used }),
++        heaps,
++        placed,
++    };
++    let mut look = sample(at_sample);
++    assert_eq!(crate::texheap::local_block_bytes(), heap_bytes());
++    assert_eq!(look.copy_room(), Some(available));
++    assert!(!look.admit_copy(available + 1));
++    assert_eq!(look.copy_room(), Some(available), "a refusal must not reduce the next request");
++    assert!(look.admit_copy(available));
++    assert_eq!(look.copy_room(), Some(0));
++    let next = sample(heap_bytes());
++    assert_eq!(next.copy_room(), Some(available + grown), "no double count on a new sample");
++    drop((first, second));
++    assert_eq!(crate::texheap::local_block_bytes(), heap_bytes());
++    eprintln!("heap growth={grown} copy room after patch={available} bytes");
++}
+diff --git a/crates/larp-gpu/src/texheap.rs b/crates/larp-gpu/src/texheap.rs
+index cb75a33..d4e73bf 100644
+--- a/crates/larp-gpu/src/texheap.rs
++++ b/crates/larp-gpu/src/texheap.rs
+@@ -56,6 +56,7 @@ unsafe extern "C" {
+         saved: *mut u64,
+     ) -> HRESULT;
+     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
++    fn larp_d3d12ma_local_block_bytes(heaps: *mut c_void) -> u64;
+     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
+     // LarpCity PR #5691: heap compaction.
+     fn larp_d3d12ma_where(heaps: *mut c_void, texture: *mut c_void, heap: *mut u64, taken: *mut u64, size: *mut u64);
+@@ -303,6 +304,14 @@ pub(crate) fn texture(
+     Some((unsafe { ID3D12Resource::from_raw(texture) }, bytes))
+ }
+ 
++/// Only the allocator's atomic local block counter. GetBudget can refresh
++/// DXGI and take the budget lock, even when the caller ignores its budget.
++pub(crate) fn local_block_bytes() -> u64 {
++    let Some(allocator) = ALLOCATOR.get().and_then(Option::as_ref) else { return 0 };
++    // SAFETY: the allocator stays live for the run, including simultaneous reads.
++    unsafe { larp_d3d12ma_local_block_bytes(allocator.raw) }
++}
++
+ /// The bytes of the heaps on the card and, of them, those in pieces taken
+ /// (the allocator's own counts); `None` before the first texture. A piece
+ /// given back is free space of its heap, for the next texture: the heap
+@@ -573,6 +582,7 @@ mod tests {
+             let taken = || {
+                 let (mut all, mut taken) = (0, 0);
+                 larp_d3d12ma_bytes(heaps, &mut all, &mut taken);
++                assert_eq!(larp_d3d12ma_local_block_bytes(heaps), all);
+                 taken
+             };
+ 

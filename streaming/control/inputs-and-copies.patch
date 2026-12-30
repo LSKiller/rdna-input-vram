@@ -1,0 +1,119 @@
+diff --git a/crates/larp-gpu/src/cardmem.rs b/crates/larp-gpu/src/cardmem.rs
+index 9f616bba82df6ddb68648b88fe16f980bb89eb98..57f7e85be3a8bffe54fec4be798613f089af8eb7 100644
+--- a/crates/larp-gpu/src/cardmem.rs
++++ b/crates/larp-gpu/src/cardmem.rs
+@@ -999,3 +999,52 @@ mod tests {
+         assert!(p.bounces <= MOST_BOUNCES);
+     }
+ }
++
++#[cfg(test)]
++#[test]
++#[ignore = "requires a fresh D3D12 process for texture heap and placement accounting"]
++fn control_copy_room_after_texture_growth() {
++    use windows::Win32::Graphics::Direct3D12::{
++        D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_STATE_COMMON,
++    };
++    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
++
++    let host = crate::host::host().expect("D3D12 host");
++    let desc = D3D12_RESOURCE_DESC {
++        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
++        Width: 512,
++        Height: 512,
++        DepthOrArraySize: 1,
++        MipLevels: 1,
++        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
++        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++        ..Default::default()
++    };
++    let make = || crate::texheap::texture(host, &desc, D3D12_RESOURCE_STATE_COMMON).unwrap();
++    let heap_bytes = || crate::texheap::bytes().map_or(0, |[blocks, _]| blocks);
++    let at_sample = heap_bytes();
++    let first = make();
++    let grown = heap_bytes() - at_sample;
++    assert!(grown >= 2 * first.1);
++    let second = make();
++    assert_eq!(heap_bytes() - at_sample, grown, "the second piece fits in the same heap");
++
++    // Keep allocation sizes real but make the budget edge deterministic.
++    let budget = 8u64 << 30;
++    let placed = 1 << 20;
++    let available = 2 << 20;
++    let used = placement_cap(budget, upscaler_on()) - placed - grown - available;
++    let sample = |heaps| {
++        let mut l = LOOK.lock().unwrap();
++        l.frame = crate::frame::current();
++        l.at = Some(Instant::now());
++        l.figures = Some(Figures { budget, system: budget, used });
++        l.heaps = heaps;
++        l.placed = placed;
++    };
++    sample(at_sample);
++    assert_eq!(placement_room(), available + grown);
++    assert!(may_place(available + 1));
++    eprintln!("heap growth={grown} copy room before patch={} bytes", available + grown);
++    drop((first, second));
++}
+diff --git a/crates/larp-gpu/src/dlssfg.rs b/crates/larp-gpu/src/dlssfg.rs
+index 134f31b5c7384eb1eca5c1d5d15285f7656defc5..48d4f7ebd89d09398c51f4223a7cc2eecde5370e 100644
+--- a/crates/larp-gpu/src/dlssfg.rs
++++ b/crates/larp-gpu/src/dlssfg.rs
+@@ -3394,3 +3394,57 @@ mod tests {
+         assert!(pool.iter().any(|slot| Arc::ptr_eq(slot, &new)));
+     }
+ }
++
++#[cfg(test)]
++#[test]
++#[ignore = "requires an isolated D3D12 process with frame generation and Frame Warp off"]
++fn control_old_sizes_during_active_generation() {
++    use crate::hostmem::{Place, Pool, now};
++    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R32_FLOAT};
++
++    assert!(!inputs_wanted());
++    assert!(held(&COPIES).is_empty());
++    let source = |w, h, format| {
++        texture(&D3D12_RESOURCE_DESC {
++            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
++            Width: w,
++            Height: h,
++            DepthOrArraySize: 1,
++            MipLevels: 1,
++            Format: format,
++            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++            ..Default::default()
++        }, INPUT_REST).expect("D3D12 input")
++    };
++    let depth = source(1920, 1080, DXGI_FORMAT_R32_FLOAT);
++    let motion = source(1920, 1080, DXGI_FORMAT_R16G16_FLOAT);
++    let new_depth = source(1280, 720, DXGI_FORMAT_R32_FLOAT);
++    let new_motion = source(1280, 720, DXGI_FORMAT_R16G16_FLOAT);
++    let bytes = || now().pools[Pool::FrameGen as usize][Place::Card as usize];
++    let base = bytes();
++    GENERATED_EACH.store(1, Relaxed);
++    let a = input_copies(&depth, &motion).unwrap();
++    let pair = bytes() - base;
++    let b = input_copies(&depth, &motion).unwrap();
++    let recorded = input_copies(&depth, &motion).unwrap();
++    assert_eq!(bytes(), base + pair * 3);
++    let current = input_copies(&new_depth, &new_motion).unwrap();
++    let small = bytes() - base - pair * 3;
++    assert!(small > 0 && pair > small);
++    let active = Arc::downgrade(&current);
++    drop((a, b, current));
++    for i in 0..600 {
++        let c = input_copies(&new_depth, &new_motion).unwrap();
++        assert!(Arc::ptr_eq(&active.upgrade().unwrap(), &c));
++        if i % 60 == 0 { trim_inactive_inputs(); }
++    }
++    drop(recorded);
++    for _ in 0..3 {
++        trim_inactive_inputs();
++    }
++    assert_eq!(bytes(), base + pair * 3 + small);
++    eprintln!("old sizes retained={} current={} bytes", pair * 3, small);
++    GENERATED_EACH.store(0, Relaxed);
++    trim_inactive_inputs();
++    assert_eq!(bytes(), base);
++}

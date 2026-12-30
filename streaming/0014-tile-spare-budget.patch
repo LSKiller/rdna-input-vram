@@ -1,0 +1,149 @@
+From ade785ddacce5611758d8728a89c2cb3c57aa27b Mon Sep 17 00:00:00 2001
+From: LSKiller <222467431+LSKiller@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 12:08:32 +0100
+Subject: [PATCH 14/16] Respect the launch VRAM cap before reserving spare ray
+ tracing tile heaps
+
+Use the lower of each fresh local DXGI budget and the launch cap for speculative growth. Check again after creation without counting the heap twice. Required allocations, the adapter-based block size and upload policy stay unchanged.
+---
+ crates/larp-gpu/src/cardmem.rs | 21 +++++++++++--
+ crates/larp-gpu/src/heaps.rs   | 54 ++++++++++++++++++++++++++--------
+ 2 files changed, 60 insertions(+), 15 deletions(-)
+
+diff --git a/crates/larp-gpu/src/cardmem.rs b/crates/larp-gpu/src/cardmem.rs
+index 9f616bb..b65b2e5 100644
+--- a/crates/larp-gpu/src/cardmem.rs
++++ b/crates/larp-gpu/src/cardmem.rs
+@@ -107,6 +107,16 @@ pub fn ask(budget: Option<u64>) {
+     }
+ }
+ 
++/// Apply the launch limit to a fresh DXGI budget without querying the
++/// driver again or taking LOOK. A missing budget stays zero.
++pub(crate) fn capped(bytes: u64) -> u64 {
++    capped_by(bytes, ASKED.load(Relaxed))
++}
++
++fn capped_by(bytes: u64, asked: u64) -> u64 {
++    if asked == 0 { bytes } else { bytes.min(asked) }
++}
++
+ /// The card's memory as the layer goes by it, in bytes.
+ #[derive(Debug, Clone, Copy)]
+ pub(crate) struct Figures {
+@@ -174,9 +184,8 @@ fn refresh_look(l: &mut Look) {
+     if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
+         return;
+     }
+-    let asked = ASKED.load(Relaxed);
+     l.figures = crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| Figures {
+-        budget: if asked == 0 { system } else { system.min(asked) },
++        budget: capped(system),
+         system,
+         used,
+     });
+@@ -789,6 +798,14 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn launch_cap_never_raises_the_reported_limit() {
++        assert_eq!(capped_by(0, 8 * GIB), 0);
++        assert_eq!(capped_by(16 * GIB, 0), 16 * GIB);
++        assert_eq!(capped_by(16 * GIB, 8 * GIB), 8 * GIB);
++        assert_eq!(capped_by(7 * GIB, 8 * GIB), 7 * GIB);
++    }
++
+     const GIB: u64 = 1 << 30;
+     /// A Series S-like budget: what the system gives an 8 GB card.
+     const EIGHT_GB_BUDGET: u64 = 71 * GIB / 10;
+diff --git a/crates/larp-gpu/src/heaps.rs b/crates/larp-gpu/src/heaps.rs
+index 02857f3..a37ee30 100644
+--- a/crates/larp-gpu/src/heaps.rs
++++ b/crates/larp-gpu/src/heaps.rs
+@@ -455,8 +455,12 @@ enum Purpose {
+ /// Minimum local VRAM headroom kept above a pre-grown 32 MiB fixed-tile spare.
+ const CARD_TILE_SPARE_HEADROOM: u64 = 512 << 20;
+ 
+-fn card_tile_spare_room(memory: Option<[u64; 4]>) -> bool {
+-    memory.is_some_and(|[budget, used, ..]| budget > 0 && used.saturating_add(CARD_TILE_SPARE_HEADROOM) <= budget)
++fn card_tile_spare_room(memory: Option<[u64; 4]>, growth: u64) -> bool {
++    // The fresh post-creation sample already includes the new heap.
++    memory.is_some_and(|[system, used, ..]| {
++        crate::cardmem::capped(system).saturating_sub(used).saturating_sub(growth)
++            >= CARD_TILE_SPARE_HEADROOM
++    })
+ }
+ 
+ fn card_tile_spare_wanted(
+@@ -471,12 +475,7 @@ fn card_tile_spare_wanted(
+         return false;
+     }
+     let block = fixed_tile_heap_for(dedicated, enabled);
+-    if free_bytes >= block {
+-        return false;
+-    }
+-    memory.is_some_and(|[budget, used, ..]| {
+-        budget > 0 && used.saturating_add(block).saturating_add(CARD_TILE_SPARE_HEADROOM) <= budget
+-    })
++    free_bytes < block && card_tile_spare_room(memory, block)
+ }
+ 
+ fn needs_card_tile_spare(pool: &Pool, block: u64) -> bool {
+@@ -881,7 +880,7 @@ fn grow_sized(
+             }
+         }
+         Purpose::CardTileSpare => {
+-            if !card_tile_spare_room(crate::host::host().and_then(|h| h.video_memory())) {
++            if !card_tile_spare_room(crate::host::host().and_then(|h| h.video_memory()), 0) {
+                 return None;
+             }
+         }
+@@ -1156,10 +1155,13 @@ mod tests {
+     fn card_tile_spare_room_checks_local_vram_only() {
+         let headroom = CARD_TILE_SPARE_HEADROOM;
+         let budget = 8 << 30;
+-        assert!(card_tile_spare_room(Some([budget, budget - headroom, 0, 0])));
+-        assert!(!card_tile_spare_room(Some([budget, budget - headroom + 1, 16 << 30, 0])));
+-        assert!(!card_tile_spare_room(Some([0, 0, 16 << 30, 0])));
+-        assert!(!card_tile_spare_room(None));
++        let exact = Some([budget, budget - headroom, 0, 0]);
++        assert!(card_tile_spare_room(exact, 0));
++        assert!(!card_tile_spare_room(exact, LARGE_FIXED_TILE_HEAP));
++        assert!(!card_tile_spare_room(Some([budget, budget - headroom + 1, 16 << 30, 0]), 0));
++        assert!(!card_tile_spare_room(Some([0, 0, 16 << 30, 0]), 0));
++        assert!(!card_tile_spare_room(Some([u64::MAX, u64::MAX, 0, 0]), 0));
++        assert!(!card_tile_spare_room(None, 0));
+     }
+ 
+     #[test]
+@@ -1699,3 +1701,29 @@ pub(crate) fn counts() -> [u64; 5] {
+         COUNT[2].load(Ordering::Relaxed),
+     ]
+ }
++
++#[cfg(test)]
++#[test]
++#[ignore = "requires a fresh process, default tile settings, a 10+ GiB D3D12 adapter and 1 GiB of local headroom"]
++fn launch_cap_limits_only_speculative_tile_growth() {
++    // A cap below the reserve forces a deterministic post-allocation refusal.
++    crate::cardmem::ask(Some(256 << 20));
++    let host = crate::host::host().expect("D3D12 host");
++    let dedicated = host.adapter_memory();
++    assert!(large_tile_heaps_enabled() && dedicated >= SMALL_CARD);
++    let kind = Kind::CardTilesFixed;
++    let block = fixed_tile_heap_size();
++    assert_eq!(block, LARGE_FIXED_TILE_HEAP);
++    let memory = host.video_memory();
++    assert!(memory.is_some_and(|[budget, used, ..]| budget.saturating_sub(used) > (1 << 30)));
++    assert!(pools()[kind as usize].heaps.iter().flatten().next().is_none());
++    assert!(!card_tile_spare_wanted(dedicated, 0, 0, false, memory, true));
++    // Exercise the post-creation recheck independently, as if the budget fell.
++    let spare = grow_sized(&host.device, kind, 0, block, Purpose::CardTileSpare);
++    assert!(spare.is_none());
++    assert!(pools()[kind as usize].heaps.iter().flatten().next().is_none());
++    let needed = tiles(&host.device, Kind::Card, crate::hostmem::Pool::RayTracing, 1 << 20).unwrap();
++    // SAFETY: this tile retains a live heap.
++    assert_eq!(unsafe { needed.heap().GetDesc().SizeInBytes }, block);
++    eprintln!("zero speculative bytes, demand heap {block} bytes");
++}
