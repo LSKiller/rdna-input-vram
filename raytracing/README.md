@@ -1,6 +1,6 @@
 # Let an invalid ray tracing table release its buffers
 
-[Patch 23](0023-stale-ray-tracing-table.patch) applies to [the upstream base](https://git.gtahub.st/VGLALALA/vodka-rdna/commit/5564fcdbd3b48e52b9ccdd1167502db2a4d4c854). It is also the [last source change in the GTA Hub test series](https://git.gtahub.st/LSKiller/vodka-rdna/commit/fb4334231dddfe1b9df3cbe3ef1ca83e1d7021c4). It changes `rt.rs` and the existing once-per-second host sweep in `host.rs`.
+[Patch 23](0023-stale-ray-tracing-table.patch) applies to [the upstream base](https://git.gtahub.st/VGLALALA/vodka-rdna/commit/5564fcdbd3b48e52b9ccdd1167502db2a4d4c854). It is the final commit of [PR #67](https://git.gtahub.st/VGLALALA/vodka-rdna/pulls/67) and the [last source change in the GTA Hub test series](https://git.gtahub.st/LSKiller/vodka-rdna/commit/fb4334231dddfe1b9df3cbe3ef1ca83e1d7021c4). It changes `rt.rs` and the existing once-per-second host sweep in `host.rs`.
 
 When a scene removes a bottom-level acceleration structure, the layer advances the version of the table used for top-level builds. A later build would replace the old table. If those builds stop, its cache entry could keep the old buffers and their allocations for the rest of the session.
 

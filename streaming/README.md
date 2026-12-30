@@ -1,6 +1,6 @@
 # VRAM experiments 13–16
 
-These experiments build on [the two VRAM reviews](../README.md). They are separate from pull requests #65 and #66. Each patch applies independently to the combined VRAM changes. The test notes below show how to replay all four.
+These are the original experiments on top of [PRs #65 and #66](../README.md). For the independent version in [PR #67](https://git.gtahub.st/VGLALALA/vodka-rdna/pulls/67), use [the VramEleven set](../README.md#test-pr-67). Its version of patch 15 tracks successful copies directly. Each patch applies independently to the combined VRAM changes. The test notes below show how to replay all four.
 
 ## What changed
 

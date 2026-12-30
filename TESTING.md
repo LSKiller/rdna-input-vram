@@ -6,13 +6,13 @@ These are proposed checks. The [automated results](REVIEW.md#automated-verificat
 
 The [local runner](tools/gpu_checks.py) builds the GPU unit test executable once and matches its ignored checks against an explicit list. It runs each selected check in a new process. It leaves out benchmarks, vendor runtime calls and the optional D3D12 debug-layer check by default. Some checks use a real graphics queue. Close any running game before comparing memory figures.
 
-From a [prepared source checkout](README.md#reproduce-a-review) with Windows build prerequisites and Python 3, run the following for the three published reviews.
+From a [prepared source checkout](README.md#reproduce-a-review) with Windows build prerequisites and Python 3, run the following for PRs #64, #65 and #66 together (`Reviews`).
 
 ```powershell
 python ..\rdna-input-vram\tools\gpu_checks.py --expect 18
 ```
 
-With the cumulative `Detiling` set use `--expect 27`. With `OwnedSlabs` use `--expect 28`. With `RayTracing` use `--expect 29`. For any individual PR or a different checkout, use `--list` to see which tests are present. The list operation builds the executable and enumerates its checks without starting a GPU test. Each requested count includes the debug check if enabled. A missing test or mismatched count makes the command fail before that suite runs.
+For [PR #67](https://git.gtahub.st/VGLALALA/vodka-rdna/pulls/67) alone (`VramEleven`), use `--expect 24`. For `VramReviews` or `FourReviews`, use `--expect 29`. With the cumulative `Detiling` set use `--expect 27`. With `OwnedSlabs` use `--expect 28`. With `RayTracing` use `--expect 29`. For any individual PR or a different checkout, use `--list` to see which tests are present. The list operation builds the executable and enumerates its checks without starting a GPU test. Each requested count includes the debug check if enabled. A missing test or mismatched count makes the command fail before that suite runs.
 
 The two legacy ordering checks use `LARP_DEFER_LISTS=0` and `LARP_TILES_AFTER_COPIES=0` respectively. The small-copy check uses `LARP_PACK_COPIES=1` and the owned-slab lifetime check uses `LARP_COPY_SLAB=1`. Each setting applies only to its own test. The runner clears these overrides for the other child processes and leaves the parent environment intact.
 
@@ -22,7 +22,7 @@ The runner does not launch a title, install anything, collect controller identif
 
 ### Small adapters and systems with two GPUs
 
-The optional large tile heap check from patch 14 requires at least 10 GiB of dedicated VRAM, over 1 GiB of local budget headroom and the normal large tile path. On a smaller card use `--skip-large-heap`. This omits only that check and reports its name. For example, `--skip-large-heap --expect 27` selects 27 checks on the cumulative `OwnedSlabs` checkout. Use `--skip-large-heap --expect 28` for `RayTracing`. It leaves the three PRs' 18 checks unchanged. Other checks still require D3D12 support, enhanced barriers and sufficient local headroom.
+The optional large tile heap check from patch 14 requires at least 10 GiB of dedicated VRAM, over 1 GiB of local budget headroom and the normal large tile path. On a smaller card use `--skip-large-heap`. This omits only that check and reports its name. For example, `--skip-large-heap --expect 27` selects 27 checks on the cumulative `OwnedSlabs` checkout. Use `--skip-large-heap --expect 28` for `RayTracing`, `VramReviews` or `FourReviews`. For `VramEleven` use `--skip-large-heap --expect 23`. The original `Reviews` set still has 18 checks. Other checks still require D3D12 support, enhanced barriers and sufficient local headroom.
 
 To test a named GPU, use the [optional adapter diagnostic](tools/d3d12-test-adapter.patch) in a clean test worktree. Its code compiles only for tests. The runner requests a hardware adapter by exact DXGI description and checks the device returned by D3D12 after creation. If two adapters share a name this selects the first match. No Windows graphics preference is changed.
 
@@ -42,7 +42,7 @@ try {
 }
 ```
 
-With the same test-only selection code, six cases from the three PRs together and 15 cases from the full set passed on **each** of an RX 9070 XT and an integrated AMD Radeon. These are repeat runs of existing checks. On the integrated device D3D12 reported unified memory. Pool readings track resource lifetime there and do not imply an equal reduction in dedicated VRAM.
+With the same test-only selection code, six cases from `Reviews` and 16 from `RayTracing` passed on **each** of an RX 9070 XT and an integrated AMD Radeon. These are repeat runs of existing checks. On the integrated device D3D12 reported unified memory. Pool readings track resource lifetime there and do not imply an equal reduction in dedicated VRAM.
 
 ## Intermittent DXIL counter test
 
@@ -129,7 +129,7 @@ Runs match by scene name and run number. Each pair must have a successful `done`
 | Numbered `segment` | Timing rows from the project's summary in route order, including repeated markers. These cover frame count, average FPS, both low-FPS metrics and the longest frame in milliseconds. |
 | `delta` | After minus before. Lower memory use and shorter longest frames have negative deltas. Higher FPS has a positive delta. A missing measurement has no delta. |
 
-Run this first for upstream versus the three reviews, then for the reviews versus the experiment under test. Avoid attributing a whole-run memory peak to a particular segment. Inspect multiple paired runs, especially when an optimization saves memory by dropping a reusable allocation.
+Compare upstream to `VramEleven` to isolate #67, or `Reviews` to `FourReviews` for its effect alongside #64–66. Avoid attributing a whole-run memory peak to a particular segment. Inspect multiple paired runs, especially when an optimization saves memory by dropping a reusable allocation.
 
 The comparison outputs fixed labels and numeric values. It omits file paths, raw log text, settings and route commands. The tests use synthetic timing rows and representative memory records. There are no gameplay benchmark results in this repository.
 

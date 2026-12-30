@@ -1,6 +1,6 @@
 # Avoid unused Ray Reconstruction work
 
-Apply these two experimental patches in order to the [upstream base](https://git.gtahub.st/VGLALALA/vodka-rdna/commit/5564fcdbd3b48e52b9ccdd1167502db2a4d4c854). They can also follow [17 and 18](../buffers/README.md) in the combined build. The open GTA Hub pull requests do not include them.
+Apply these two experimental patches in order to the [upstream base](https://git.gtahub.st/VGLALALA/vodka-rdna/commit/5564fcdbd3b48e52b9ccdd1167502db2a4d4c854). They can also follow [17 and 18](../buffers/README.md) in the combined build. Both changes are in [PR #67](https://git.gtahub.st/VGLALALA/vodka-rdna/pulls/67).
 
 | Controlled 1920 × 1080 case | Before | After | Measurement point |
 |---|---:|---:|---|
@@ -29,7 +29,7 @@ The [optional readback test](control/guide-readback.patch) runs the old conversi
 
 The source trees after 19 and 20 on the base revision are `501c701df387ca2d9ee85f61bc7a5b72de795b7d` and `099c7889df15753c2270adddb70dfade9a507fa9`. Each stage passed 897 GPU and 49 overlay tests.
 
-The [three GTA Hub branches](../README.md) plus experiments 13–20 produced tree `c813b14cdd3521c243ba252936b54c694c9d0952`. All 1,878 enabled tests passed with `cargo test --locked --no-fail-fast --workspace --lib --bins`. It skipped 51 opt-in tests. Another 26 selected GPU tests passed separately with the [legacy test settings](../streaming/README.md#integration). The debug-layer detiling check remains excluded. The optional readback above is separate from those totals.
+The [PRs #64–66](../README.md) plus experiments 13–20 produced tree `c813b14cdd3521c243ba252936b54c694c9d0952`. All 1,878 enabled tests passed with `cargo test --locked --no-fail-fast --workspace --lib --bins`. It skipped 51 opt-in tests. Another 26 selected GPU tests passed separately with the [legacy test settings](../streaming/README.md#integration). The debug-layer detiling check remains excluded. The optional readback above is separate from those totals.
 
 The release build passed `cargo build --locked --release -p larp --bin vodka` and started with `--help` and `run --help` (local build ID `test-c813b14cdd3521c2`). All seven checks in the clean-worktree procedure below passed again, with the same allocation and readback results.
 

@@ -1,6 +1,6 @@
 # An idle detiling buffer under VRAM pressure
 
-[Patch 21](0021-cold-detile-spare.patch) applies independently to [v1.5.0-pre.4.1](https://git.gtahub.st/VGLALALA/vodka-rdna/commit/5564fcdbd3b48e52b9ccdd1167502db2a4d4c854). It is an experiment outside the open GTA Hub pull requests.
+[Patch 21](0021-cold-detile-spare.patch) applies independently to [v1.5.0-pre.4.1](https://git.gtahub.st/VGLALALA/vodka-rdna/commit/5564fcdbd3b48e52b9ccdd1167502db2a4d4c854). The change is in [PR #67](https://git.gtahub.st/VGLALALA/vodka-rdna/pulls/67).
 
 The texture uploader reserves up to two 8 MiB GPU buffers to rearrange compressed texture blocks. A busy period can create the second buffer, which then stays in the pool. Recreating these buffers is expensive. The first buffer should remain warm even when the card is over budget.
 
@@ -39,7 +39,7 @@ A first prototype allowed repeated evictions in one pressure episode. A recreati
 
 A [separate readback test](control/recreate-and-read.patch) fills the primary buffer, uses a nonzero offset in the spare, checks ownership before submission, waits for completion and forces a retirement between cases. All 2,588,672 bytes matched CPU detiling across eight BC1, BC3, BC4, BC5, BC6H and BC7 cases. This test runs without D3D12 debug messages. The original debug-layer test still requires that layer and remains separate.
 
-The patch by itself produced tree `7ff8b8a261ab659798bda1b918867a47f4b0351a`. It passed 898 GPU and 49 overlay tests plus its isolated pool check. The [combined checkout](../README.md#reproduce-a-review) with the three reviews and 13–21 produced tree `fdd90442138e7efa553b8d8f090ad6a65bb7e603`. All 1,894 regular workspace tests passed with `cargo test --locked --no-fail-fast --workspace`, with 52 opt-in tests outside that count. Another 27 GPU checks passed in separate processes.
+The patch by itself produced tree `7ff8b8a261ab659798bda1b918867a47f4b0351a`. It passed 898 GPU and 49 overlay tests plus its isolated pool check. The [combined checkout](../README.md#reproduce-a-review) with #64–66 and 13–21 produced tree `fdd90442138e7efa553b8d8f090ad6a65bb7e603`. All 1,894 regular workspace tests passed with `cargo test --locked --no-fail-fast --workspace`, with 52 opt-in tests outside that count. Another 27 GPU checks passed in separate processes.
 
 ## Reproduce
 

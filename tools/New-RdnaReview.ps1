@@ -3,7 +3,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Destination,
-    [ValidateSet('DualSense', 'VramLifetime', 'VramCleanup', 'Reviews', 'Streaming', 'Buffers', 'Reconstruction', 'Detiling', 'OwnedSlabs', 'RayTracing')]
+    [ValidateSet('DualSense', 'VramLifetime', 'VramCleanup', 'VramEleven', 'VramReviews', 'FourReviews', 'Reviews', 'Streaming', 'Buffers', 'Reconstruction', 'Detiling', 'OwnedSlabs', 'RayTracing')]
     [string]$Set = 'Reviews',
     [string]$Source = '.'
 )
@@ -23,6 +23,9 @@ if ($LASTEXITCODE) { throw "The source checkout needs upstream commit $base" }
 
 # Tree IDs refer to file contents. Local commit IDs vary with the committer.
 $trees = @{
+    VramEleven = 'eb9033e71ecb352ad79da33d5146345948d00757'
+    VramReviews = 'e1721ee4bd5880329646626b9f529b936a07d561'
+    FourReviews = '0bb0eee38a95cee294c7daef963a5f80a9fa660d'
     DualSense = '882b031f9389489ea75169962273da9d212a9b51'
     VramLifetime = '39df9d36a6a9941f785ed2dcb0b051585a4de524'
     VramCleanup = '940d80323acac3f9c6769d708f7011bd549888fe'
@@ -35,6 +38,7 @@ $trees = @{
     RayTracing = '0bec5b24c71f764ea06a88ef7a095aeaa8802bd0'
 }
 $series = @{
+    VramEleven = @('standalone/0067-vram-eleven.patch')
     DualSense = @(
         'patches/0001-dualsense-input.patch'
         'patches/0005-motor-stop.patch'
@@ -75,6 +79,8 @@ $series = @{
     )
 }
 $series.Reviews = @($series.DualSense + $series.VramLifetime | Sort-Object) + $series.VramCleanup
+$series.FourReviews = $series.Reviews + $series.VramEleven
+$series.VramReviews = $series.VramLifetime + $series.VramCleanup + $series.VramEleven
 $order = @('Reviews', 'Streaming', 'Buffers', 'Reconstruction', 'Detiling', 'OwnedSlabs', 'RayTracing')
 $stages = if ($Set -in $order) {
     foreach ($stage in $order) {

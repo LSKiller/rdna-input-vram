@@ -1,6 +1,6 @@
 # Release a full 16 MiB heap with its last owner
 
-[Patch 22](0022-full-owned-heap.patch) changes one file, `crates/larp-gpu/src/ownedslab.rs`. It applies directly to the [upstream base](https://git.gtahub.st/VGLALALA/vodka-rdna/commit/5564fcdbd3b48e52b9ccdd1167502db2a4d4c854) or after the earlier experiments. It is separate from the open GTA Hub reviews.
+[Patch 22](0022-full-owned-heap.patch) changes one file, `crates/larp-gpu/src/ownedslab.rs`. It applies directly to the [upstream base](https://git.gtahub.st/VGLALALA/vodka-rdna/commit/5564fcdbd3b48e52b9ccdd1167502db2a4d4c854) or after the earlier experiments. The change is in [PR #67](https://git.gtahub.st/VGLALALA/vodka-rdna/pulls/67).
 
 The allocator packs copies into 16 MiB D3D12 heaps in one direction, with 64 KiB alignment. When a reservation consumed the last byte, the pool kept the full heap until another eligible request arrived. No later request could use that heap.
 

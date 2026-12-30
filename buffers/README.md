@@ -1,6 +1,6 @@
 # Frame Warp and small copy buffers
 
-These two experimental patches apply independently to the upstream [v1.5.0-pre.4.1 revision](https://git.gtahub.st/VGLALALA/vodka-rdna/commit/5564fcdbd3b48e52b9ccdd1167502db2a4d4c854). They can also follow the [streaming experiments](../streaming/README.md). Neither patch is in the open GTA Hub reviews.
+These two experimental patches apply independently to the upstream [v1.5.0-pre.4.1 revision](https://git.gtahub.st/VGLALALA/vodka-rdna/commit/5564fcdbd3b48e52b9ccdd1167502db2a4d4c854). They can also follow the [streaming experiments](../streaming/README.md). Both changes are in [PR #67](https://git.gtahub.st/VGLALALA/vodka-rdna/pulls/67).
 
 ## [17 · Frame Warp output](0017-frame-warp-output.patch)
 
@@ -38,7 +38,7 @@ For the repeated sequence 192, 128, 64, 128 KiB, 256 live buffers occupied 192 h
 
 Applied independently, patch 17 passed 896 GPU and 49 overlay tests and patch 18 passed 898 GPU and 49 overlay tests. Each also passed its isolated D3D12 check. Their individual source trees are `7df07e715a2523df882038da26b04137db4d9935` and `af34bec5209d619a7f03ecda6d6c67ab7bfaf0e0`. Applying just these two patches to the upstream base produced tree `fe8e2f988efa0f4506fdbc906d24b24fd5030b44`.
 
-Merging the three open pull request branches and applying 13–18 produced tree `428301ebc357c37e2583813ba22c89ad01edd23c`. All 1,877 enabled tests passed in `cargo test --locked --no-fail-fast --workspace --lib --bins`. The 49 opt-in tests are outside that count. A separate 24-case GPU run passed, including the two legacy cases with [their expected test settings](../streaming/README.md#integration). The debug-layer detiling check is excluded.
+Merging #64, #65 and #66 and applying 13–18 produced tree `428301ebc357c37e2583813ba22c89ad01edd23c`. All 1,877 enabled tests passed in `cargo test --locked --no-fail-fast --workspace --lib --bins`. The 49 opt-in tests are outside that count. A separate 24-case GPU run passed, including the two legacy cases with [their expected test settings](../streaming/README.md#integration). The debug-layer detiling check is excluded.
 
 A second run using the instructions below reproduced every allocation, retention and payload value in all 80 rows. The timing column varies between runs.
 

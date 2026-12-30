@@ -1,33 +1,55 @@
 # Vodka RDNA · DualSense input and VRAM
 
-The three GTA Hub pull requests each target the same upstream revision. Reviewers can test any one on its own.
+The four GTA Hub pull requests each target the same upstream revision. Reviewers can test any one on its own.
 
 | Pull request | Scope | Local reproduction |
 |---|---|---|
 | [#64 · DualSense](https://git.gtahub.st/VGLALALA/vodka-rdna/pulls/64) | Native pad input and motor stop retry | Patches 01 and 05 |
 | [#65 · VRAM budget and tracking](https://git.gtahub.st/VGLALALA/vodka-rdna/pulls/65) | Copy budget, frame inputs and alias heap tracking | Patches 02–04 and 06–08 |
 | [#66 · VRAM cleanup](https://git.gtahub.st/VGLALALA/vodka-rdna/pulls/66) | Four cache lifetime changes after graphics settings change | [Standalone patch and checks](followup/README.md#standalone-pull-request) |
+| [#67 · VRAM and heap growth](https://git.gtahub.st/VGLALALA/vodka-rdna/pulls/67) | Eleven changes to buffer lifetimes, copies and allocation budgets | [Eleven-commit mailbox](standalone/0067-vram-eleven.patch) |
 
 The [individual follow-up patches 09–12](followup/README.md) remain available for testing each change on top of #65. Choose **either** those four patches **or** the single #66 patch. Applying both would duplicate the changes. All 1,250 enabled library tests passed with patches 01–12 together.
 
-The three published branches together produce tree `40289a7a13d96ec41e07e40d82c0ed7e05609a74`. The same tree reconstructed from this repository passed **1,885 regular workspace tests** and [18 separate GPU checks](TESTING.md#isolated-gpu-checks). The optimized executable started with both help commands. Six of these checks also passed on both a dedicated RX 9070 XT and an integrated Radeon using the [test-only adapter selector](TESTING.md#small-adapters-and-systems-with-two-gpus). In-game measurements and physical controller checks remain open.
+## Test PR 67
 
-## Test the combined changes on GTA Hub
+[PR #67](https://git.gtahub.st/VGLALALA/vodka-rdna/pulls/67) contains eleven commits for experiments 13–23. Use `VramEleven` for this PR alone or `FourReviews` to include #64, #65 and #66. Avoid adding 13–23 to either checkout a second time.
 
-The [test branch](https://git.gtahub.st/LSKiller/vodka-rdna/src/branch/test/input-vram/) has the three reviews together as [one starting point](https://git.gtahub.st/LSKiller/vodka-rdna/commit/bfe322381ea9afe8bb662f876f6b7d8199d610a5). Experiments 13–23 follow as eleven individual commits. The [code through experiment 23](https://git.gtahub.st/LSKiller/vodka-rdna/commit/fb4334231dddfe1b9df3cbe3ef1ca83e1d7021c4) passed **1,896 regular workspace tests** and **29 isolated GPU checks**. Experiments 18, 21 and 23 have measured trade-offs. The [fork guide](https://git.gtahub.st/LSKiller/vodka-rdna/src/branch/test/input-vram/scripts/rdna-review) explains how to reproduce the measurements. If the DXIL counter test fails, see the [isolated check](TESTING.md#intermittent-dxil-counter-test).
+The original test series used the input pool from #65 and #66 for experiment 15. The [revised implementation](https://git.gtahub.st/LSKiller/vodka-rdna/commit/61ab2878b3c034027b06074de7d545d69de88763) observes successful input copies independently. After 120 stable frames, a sweep may release one idle depth/motion pair of a different size. A controlled D3D12 test released 50.625 MiB of old 1080p inputs and retained 7.5 MiB of active 720p inputs. The combined source differs from the original `RayTracing` checkout only in `dlssfg.rs` and `host.rs`.
+
+| Checkout | Enabled workspace tests passed | Opt-in tests excluded | Separate GPU checks passed | Git tree |
+|---|---:|---:|---:|---|
+| `VramEleven` · #67 | 1,874 | 49 | 24 | `eb9033e71ecb352ad79da33d5146345948d00757` |
+| `VramReviews` · #65–67 | 1,891 | 54 | 29 | `e1721ee4bd5880329646626b9f529b936a07d561` |
+| `FourReviews` · #64–67 | 1,896 | 54 | 29 | `0bb0eee38a95cee294c7daef963a5f80a9fa660d` |
+
+All 24 merge orders of the four PR heads produced the same source tree on `5564fcd`. The workspace runs used one test thread and a fresh temporary directory. Each selected GPU check ran in its own process. The counts overlap. A game session, a physical controller and live NVIDIA runtime checks are still needed.
+
+## Reproduce the earlier comparisons
+
+PRs #64, #65 and #66 together produce tree `40289a7a13d96ec41e07e40d82c0ed7e05609a74`. The same tree reconstructed from this repository passed **1,885 regular workspace tests** and [18 separate GPU checks](TESTING.md#isolated-gpu-checks). The optimized executable started with both help commands. Six of these checks also passed on both a dedicated RX 9070 XT and an integrated Radeon using the [test-only adapter selector](TESTING.md#small-adapters-and-systems-with-two-gpus). In-game measurements and physical controller checks remain open.
+
+The original [test branch](https://git.gtahub.st/LSKiller/vodka-rdna/src/branch/test/input-vram/) has #64–66 together as [one starting point](https://git.gtahub.st/LSKiller/vodka-rdna/commit/bfe322381ea9afe8bb662f876f6b7d8199d610a5). The earlier versions of experiments 13–23 follow as eleven individual commits. The [code through experiment 23](https://git.gtahub.st/LSKiller/vodka-rdna/commit/fb4334231dddfe1b9df3cbe3ef1ca83e1d7021c4) passed **1,896 regular workspace tests** and **29 isolated GPU checks**. Experiments 18, 21 and 23 have measured trade-offs. The [fork guide](https://git.gtahub.st/LSKiller/vodka-rdna/src/branch/test/input-vram/scripts/rdna-review) explains how to reproduce the measurements. If the DXIL counter test fails, see the [isolated check](TESTING.md#intermittent-dxil-counter-test).
 
 ## Reproduce a review
 
-Use a local upstream clone containing `5564fcdbd3b48e52b9ccdd1167502db2a4d4c854`, Git with a committer identity, and PowerShell. Put this repository beside the upstream clone. From the upstream checkout, [prepare a detached worktree](tools/New-RdnaReview.ps1) for the four changes in #66 and run the regular library tests with the project's Windows build prerequisites.
+Use a local upstream clone containing `5564fcdbd3b48e52b9ccdd1167502db2a4d4c854`, Git with a committer identity, Python 3 and PowerShell. Put this repository beside the upstream clone. From the upstream checkout, [prepare a detached worktree](tools/New-RdnaReview.ps1) for PR #67 and run the workspace tests with the project's Windows build prerequisites.
 
 ```powershell
-..\rdna-input-vram\tools\New-RdnaReview.ps1 -Set VramCleanup -Destination ..\rdna-check-66
+..\rdna-input-vram\tools\New-RdnaReview.ps1 -Set VramEleven -Destination ..\rdna-check-67
 if (-not $?) { throw 'Preparation failed' }
-Push-Location ..\rdna-check-66
+$previousTarget = $env:CARGO_TARGET_DIR
+Push-Location ..\rdna-check-67
 try {
-    cargo test --locked --no-fail-fast -p larp-gpu -p larp-overlay --lib --target-dir target
+    $env:CARGO_TARGET_DIR = Join-Path (Get-Location) 'target'
+    cargo test --locked --no-fail-fast --workspace -- --test-threads=1
     if ($LASTEXITCODE) { throw 'Tests failed' }
-} finally { Pop-Location }
+    python -B ..\rdna-input-vram\tools\gpu_checks.py --expect 24
+    if ($LASTEXITCODE) { throw 'GPU checks failed' }
+} finally {
+    $env:CARGO_TARGET_DIR = $previousTarget
+    Pop-Location
+}
 ```
 
 Choose a **new destination** for each run. The script uses local patches, applies #66 with Git's three-way fallback where it overlaps #65, and checks file trees against the tested revisions. It leaves the original working files and branch alone. It never pushes or merges a remote branch.
@@ -37,19 +59,22 @@ Choose a **new destination** for each run. The script uses local patches, applie
 | `DualSense` | Only #64 |
 | `VramLifetime` | Only #65 |
 | `VramCleanup` | Only #66 |
-| `Reviews` (default) | All three PRs together |
+| `VramEleven` | Only #67 |
+| `VramReviews` | #65, #66 and #67 |
+| `FourReviews` | All four PRs |
+| `Reviews` (default) | #64, #65 and #66 |
 | `Streaming` | Reviews and 13–16 |
 | `Buffers` | Reviews and 13–18 |
 | `Reconstruction` | Reviews and 13–20 |
 | `Detiling` | Reviews and 13–21 |
 | `OwnedSlabs` | Reviews and 13–22 |
-| `RayTracing` | Reviews and 13–23 |
+| `RayTracing` | Reviews and the earlier 13–23 series |
 
-For a set including #64 add `-p larp-hle` to the library tests. The isolated GPU checks are described in the linked experiment notes. Use [the test guide](TESTING.md) to check controller behavior and compare memory use in a game.
+Use `--expect 29` for `VramReviews` or `FourReviews`. The isolated GPU checks are described in the linked experiment notes. Use [the test guide](TESTING.md) to check controller behavior and compare memory use in a game.
 
-## Further VRAM experiments
+## Measurements for the original series
 
-[Experiments 13–16 and hardware checks](streaming/README.md) cover Streamline tag images, speculative ray tracing heaps, old depth and motion sizes, and the admission of optional copies during texture streaming. These four patches are separate from the open reviews. Each includes a regression test. The baseline comparisons use real D3D12 resources on a Radeon RX 9070 XT and controlled inputs.
+[Experiments 13–16 and hardware checks](streaming/README.md) cover Streamline tag images, speculative ray tracing heaps, old depth and motion sizes, and the admission of optional copies during texture streaming. The standalone PR uses the revised version of 15 described above. Each includes a regression test. The baseline comparisons use real D3D12 resources on a Radeon RX 9070 XT and controlled inputs.
 
 [Experiments 17 and 18](buffers/README.md) cover Frame Warp output lifetime and packing small GPU buffers. A [40-pair D3D12 comparison](buffers/packing.csv) shows both peak reductions and cases with higher retained memory after a partial release. The patch for each experiment applies directly to the base revision.
 
@@ -59,7 +84,7 @@ For a set including #64 add `-p larp-hle` to the library tests. The isolated GPU
 
 [Experiment 22](slabs/README.md) lets a full 16 MiB owned-copy heap go with its last buffer. [Eight D3D12 sequences](slabs/endings.csv) showed earlier release when the last heap filled exactly, with no change in peak usage.
 
-[Experiment 23](raytracing/README.md) removes a stale ray tracing table from the cache even when a scene ends without another top-level build. Five controlled workloads exercised real D3D12 buffers with both retirement modes. The last outstanding list and the normal release delay still govern when the buffers can go. The [sweep timing test](raytracing/README.md#sweep-cost) measured up to 3.10 ms when releasing 32,768 small allocations together. An [optional allocator patch](raytracing/README.md#optional-comparison-for-large-tables) reduced the median CPU cost by about 10% in a separate paired test of that case. Neither the VRAM totals nor the three pull requests change.
+[Experiment 23](raytracing/README.md) removes a stale ray tracing table from the cache even when a scene ends without another top-level build. Five controlled workloads exercised real D3D12 buffers with both retirement modes. The last outstanding list and the normal release delay still govern when the buffers can go. The [sweep timing test](raytracing/README.md#sweep-cost) measured up to 3.10 ms when releasing 32,768 small allocations together. An [optional allocator patch](raytracing/README.md#optional-comparison-for-large-tables) reduced the median CPU cost by about 10% in a separate paired test of that case. The optional patch leaves the VRAM totals unchanged and is outside all four PRs.
 
 The [route comparison](TESTING.md#compare-two-test-route-batches) pairs completed runs from the project’s `test-route.ps1`. It compares whole-run memory readings alongside the original per-segment frame times and flags incompatible runs.
 
