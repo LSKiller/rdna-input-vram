@@ -1,0 +1,48 @@
+diff --git a/crates/larp-gpu/src/ownedslab.rs b/crates/larp-gpu/src/ownedslab.rs
+index 50d25cf..6025663 100644
+--- a/crates/larp-gpu/src/ownedslab.rs
++++ b/crates/larp-gpu/src/ownedslab.rs
+@@ -286,6 +286,43 @@ mod tests {
+         assert_eq!(fit(0, LARGEST), Some((0, LARGEST)));
+     }
+ 
++    #[test]
++    #[ignore = "isolated D3D12 process with LARP_COPY_SLAB=1 and local headroom"]
++    fn control_full_owned_slab_awaits_the_next_request() {
++        use crate::hostmem::{Place, Pool, now};
++        let host = crate::host::host().unwrap();
++        let card = || now().pools[Pool::Copies as usize][Place::Card as usize];
++        let base = card();
++        let list = host.new_list().unwrap();
++        let mut live = Vec::new();
++        for index in 0..HEAP / LARGEST {
++            let (heap, offset, placed) = place(LARGEST).expect("a 1 MiB placement");
++            assert_eq!(offset, index * LARGEST);
++            let buffer = host.owned_title_buffer(LARGEST, Some((&heap, offset))).unwrap();
++            assert!(crate::poolheap::hold(&buffer, &heap));
++            live.push((buffer, placed));
++        }
++        assert_eq!(COUNTS.live.load(Relaxed), HEAP);
++        assert_eq!(COUNTS.kept.load(Relaxed), HEAP);
++        assert_eq!(card(), base + HEAP);
++        list.keep(&live[0].0);
++        list.close();
++        // Drop the final placement first. The list still owns the first buffer.
++        drop(live.pop());
++        assert_eq!(COUNTS.kept.load(Relaxed), HEAP);
++        drop(live);
++        assert_eq!(COUNTS.live.load(Relaxed), 0);
++        assert_eq!(card(), base + HEAP);
++        list.release();
++        assert_eq!(COUNTS.kept.load(Relaxed), HEAP);
++        assert_eq!(card(), base + HEAP);
++        eprintln!("owned slab bytes after last user: {}", card() - base);
++        let full = SLABS.lock().unwrap().now.take().unwrap();
++        assert_eq!(full.next, HEAP);
++        drop(full);
++        assert_eq!(card(), base);
++    }
++
+     #[test]
+     fn copies_and_heaps_are_counted_until_let_go() {
+         let c = counts();

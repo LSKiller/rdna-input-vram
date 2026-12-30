@@ -12,9 +12,9 @@ From a [prepared source checkout](README.md#reproduce-a-review) with Windows bui
 python ..\rdna-input-vram\tools\gpu_checks.py --expect 18
 ```
 
-With the cumulative `Detiling` set use `--expect 27`. For any individual PR or a different checkout, use `--list` to see which tests are present. The list operation builds the executable and enumerates its checks without starting a GPU test. Each requested count includes the debug check if enabled. A missing test or mismatched count makes the command fail before that suite runs.
+With the cumulative `Detiling` set use `--expect 27`. With `OwnedSlabs` use `--expect 28`. For any individual PR or a different checkout, use `--list` to see which tests are present. The list operation builds the executable and enumerates its checks without starting a GPU test. Each requested count includes the debug check if enabled. A missing test or mismatched count makes the command fail before that suite runs.
 
-The two legacy ordering checks use `LARP_DEFER_LISTS=0` and `LARP_TILES_AFTER_COPIES=0` respectively. The packing check uses `LARP_PACK_COPIES=1`. Each setting applies only to its own test. The runner clears these overrides for the other child processes and leaves the parent environment intact.
+The two legacy ordering checks use `LARP_DEFER_LISTS=0` and `LARP_TILES_AFTER_COPIES=0` respectively. The small-copy check uses `LARP_PACK_COPIES=1` and the owned-slab lifetime check uses `LARP_COPY_SLAB=1`. Each setting applies only to its own test. The runner clears these overrides for the other child processes and leaves the parent environment intact.
 
 Use `--debug-layer` to add `detile_gpu::tests::gpu_matches_cpu_detile_byte_for_byte` when the D3D12 debug layer is available. The [functional comparison for patch 21](detiling/README.md#correctness) compares CPU and GPU data without debugging messages. It cannot detect all API usage errors the debug layer might report.
 

@@ -27,6 +27,7 @@ CHECKS = (
     "host::wait_test_support::sparse_unmap_waits_for_pending_copies",
     "hudless::tests::hudless_ring_releases_only_cache_references_when_fsr_stops",
     "list::wait_tests::wait32_mask_on_guest_queues",
+    "ownedslab::tests::full_owned_slab_follows_the_last_buffer_held_by_a_list",
     "pipeline::blobs::offline_tests::offline_real_d3d12_cache_roundtrip",
     "poolheap::alias_policy_tests::alias_heap_stays_counted_until_the_last_placed_resource_drops",
     "poolheap::cleanup_tests::placed_buffers_keep_the_heap_alive_after_pruning",
@@ -40,6 +41,7 @@ CHECKS = (
 )
 DEBUG = "detile_gpu::tests::gpu_matches_cpu_detile_byte_for_byte"
 FLAGS = {
+    "ownedslab::tests::full_owned_slab_follows_the_last_buffer_held_by_a_list": ("LARP_COPY_SLAB", "1"),
     "list::wait_tests::wait32_mask_on_guest_queues": ("LARP_DEFER_LISTS", "0"),
     "host::wait_test_support::sparse_unmap_waits_for_pending_copies": ("LARP_TILES_AFTER_COPIES", "0"),
     "copyheaps::packing_tests::mixed_copies_keep_only_the_heaps_they_own": ("LARP_PACK_COPIES", "1"),

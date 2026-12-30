@@ -1,0 +1,143 @@
+From e487a44b43780fea7f3a5edb6eebb302afba70fd Mon Sep 17 00:00:00 2001
+From: LSKiller <222467431+LSKiller@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 13:44:45 +0100
+Subject: [PATCH 22] Transfer a full owned-copy heap to its last placement
+
+No further reservation can use an exactly filled 16 MiB slab. Move the pool references to the caller, preserving earlier buffers and avoiding heap destruction under the slab lock. Exercise failed final placement, a partially used tail and command-list ownership.
+---
+ crates/larp-gpu/src/ownedslab.rs | 90 ++++++++++++++++++++++++++++----
+ 1 file changed, 80 insertions(+), 10 deletions(-)
+
+diff --git a/crates/larp-gpu/src/ownedslab.rs b/crates/larp-gpu/src/ownedslab.rs
+index 50d25cf..6ee25ee 100644
+--- a/crates/larp-gpu/src/ownedslab.rs
++++ b/crates/larp-gpu/src/ownedslab.rs
+@@ -10,8 +10,8 @@
+ //!
+ //! A copy is placed at the next free offset of the heap made last, and a
+ //! range is never placed twice: a heap is zeroed when it is made, so a copy
+-//! starts with zeroed bytes, as a committed buffer did. When a copy does not
+-//! fit, a new heap is made and the last one is let go here: each placed copy
++//! starts with zeroed bytes, as a committed buffer did. When the heap fills
++//! exactly or the next copy does not fit, we let it go here: each placed copy
+ //! holds its heap (`crate::poolheap::hold`), so a heap goes with the last
+ //! copy in it, after the card is done with that copy. A copy larger than
+ //! [`LARGEST`] is committed as before, and so is one whose heap or placement
+@@ -159,11 +159,16 @@ impl<H: Clone> Slabs<H> {
+         {
+             n.next = end;
+             counts.live.fetch_add(bytes, Relaxed);
+-            let placed = Placed {
+-                book: n.book.clone(),
+-                bytes,
++            // No later placement fits once the last aligned range is
++            // assigned. Transfer the pool's references to that placement
++            // so no driver release runs under the slab lock.
++            let (heap, book) = if end == HEAP {
++                let full = self.now.take().expect("the heap being filled");
++                (full.heap, full.book)
++            } else {
++                (n.heap.clone(), n.book.clone())
+             };
+-            out.placed = Some((n.heap.clone(), at, placed));
++            out.placed = Some((heap, at, Placed { book, bytes }));
+             return out;
+         }
+         // The last heap is let go here: the copies in it hold it. Its book
+@@ -286,6 +291,69 @@ mod tests {
+         assert_eq!(fit(0, LARGEST), Some((0, LARGEST)));
+     }
+ 
++    #[test]
++    fn exact_fit_transfers_the_last_slot_even_when_growth_is_off() {
++        let c = counts();
++        let mut slabs = Slabs { counts: c, now: None };
++        let heap = Arc::new(1);
++        let first = slabs.place(LARGEST, || Some(heap.clone())).unwrap();
++        for _ in 1..(HEAP / LARGEST - 1) {
++            drop(slabs.place(LARGEST, || unreachable!()).unwrap());
++        }
++        let last = slabs.place_with_gone(LARGEST - 1, false, TIGHT_SLACK, || unreachable!());
++        assert!(last.gone.is_none(), "transfer the heap to the caller");
++        let (held, offset, placed) = last.placed.unwrap();
++        assert_eq!(offset, HEAP - LARGEST);
++        assert!(Arc::ptr_eq(&held, &heap));
++        assert!(slabs.now.is_none());
++        assert_eq!(c.kept.load(Relaxed), HEAP);
++        // Model a failed host placement after the last reservation.
++        drop((held, placed));
++        assert_eq!(c.live.load(Relaxed), LARGEST);
++        assert_eq!(c.kept.load(Relaxed), HEAP);
++        drop(first);
++        assert_eq!(c.live.load(Relaxed), 0);
++        assert_eq!(c.kept.load(Relaxed), 0);
++        assert_eq!(Arc::strong_count(&heap), 1);
++        assert!(slabs.place_with(1, false, TIGHT_SLACK, || unreachable!()).is_none());
++        let next = slabs.place(1, || Some(Arc::new(2))).unwrap();
++        assert_eq!((*next.0, next.1), (2, 0));
++    }
++
++    #[test]
++    #[ignore = "isolated D3D12 process with LARP_COPY_SLAB=1 and local headroom"]
++    fn full_owned_slab_follows_the_last_buffer_held_by_a_list() {
++        use crate::hostmem::{Place, Pool, now};
++        let host = crate::host::host().unwrap();
++        let card = || now().pools[Pool::Copies as usize][Place::Card as usize];
++        let base = card();
++        let list = host.new_list().unwrap();
++        let mut live = Vec::new();
++        for index in 0..HEAP / LARGEST {
++            let (heap, offset, placed) = place(LARGEST).expect("a 1 MiB placement");
++            assert_eq!(offset, index * LARGEST);
++            let buffer = host.owned_title_buffer(LARGEST, Some((&heap, offset))).unwrap();
++            assert!(crate::poolheap::hold(&buffer, &heap));
++            live.push((buffer, placed));
++        }
++        assert_eq!(COUNTS.live.load(Relaxed), HEAP);
++        assert_eq!(COUNTS.kept.load(Relaxed), HEAP);
++        assert_eq!(card(), base + HEAP);
++        list.keep(&live[0].0);
++        list.close();
++        // Drop the final placement first. The list still owns the first buffer.
++        drop(live.pop());
++        assert_eq!(COUNTS.kept.load(Relaxed), HEAP);
++        drop(live);
++        assert_eq!(COUNTS.live.load(Relaxed), 0);
++        assert_eq!(card(), base + HEAP);
++        list.release();
++        assert_eq!(COUNTS.kept.load(Relaxed), 0);
++        assert_eq!(card(), base);
++        assert!(SLABS.lock().unwrap().now.is_none());
++        eprintln!("owned slab bytes after last user: {}", card() - base);
++    }
++
+     #[test]
+     fn copies_and_heaps_are_counted_until_let_go() {
+         let c = counts();
+@@ -383,11 +451,12 @@ mod tests {
+     fn place_with_gone_returns_replaced_heap_on_rollover_and_failure() {
+         let c = counts();
+         let mut slabs = Slabs::<u32> { counts: c, now: None };
+-        let p1 = slabs.place_with_gone(LARGEST, true, SLACK, || Some(10));
++        // Leave an aligned tail that is too small for the next request.
++        let p1 = slabs.place_with_gone(LARGEST - ALIGN, true, SLACK, || Some(10));
+         assert!(p1.gone.is_none());
+         let (_h1, _at1, placed1) = p1.placed.unwrap();
+ 
+-        // Fill the rest of heap 10 until rollover replaces it.
++        // A non-fitting request still hands the old heap back to the caller.
+         let mut live = vec![placed1];
+         let mut rolled = None;
+         for _ in 0..32 {
+@@ -406,8 +475,9 @@ mod tests {
+         // Even when `make` fails after taking `now`, the replaced heap is returned in `gone`.
+         let mut slabs2 = Slabs::<u32> { counts: counts(), now: None };
+         let mut hold = Vec::new();
+-        for _ in 0..16 {
+-            let p = slabs2.place_with_gone(LARGEST, true, SLACK, || Some(99));
++        for i in 0..HEAP / LARGEST {
++            let bytes = if i == 0 { LARGEST - ALIGN } else { LARGEST };
++            let p = slabs2.place_with_gone(bytes, true, SLACK, || Some(99));
+             if let Some((_, _, g)) = p.placed {
+                 hold.push(g);
+             }

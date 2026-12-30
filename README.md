@@ -38,6 +38,7 @@ Choose a **new destination** for each run. The script uses local patches, applie
 | `Buffers` | Reviews and 13–18 |
 | `Reconstruction` | Reviews and 13–20 |
 | `Detiling` | Reviews and 13–21 |
+| `OwnedSlabs` | Reviews and 13–22 |
 
 For a set including #64 add `-p larp-hle` to the library tests. The isolated GPU checks are described in the linked experiment notes. Use [the test guide](TESTING.md) to check controller behavior and compare memory use in a game.
 
@@ -50,6 +51,8 @@ For a set including #64 add `-p larp-hle` to the library tests. The isolated GPU
 [Experiments 19 and 20](reconstruction/README.md) address refused Ray Reconstruction requests and redundant fallback masks. The tests include a gated queue and byte comparisons with synthetic shader inputs. A live NVIDIA run is still needed.
 
 [Experiment 21](detiling/README.md) retires one 8 MiB detiling buffer only after sustained pressure and idle time. It keeps the first buffer warm and limits repeated allocation stalls. The [timings](detiling/timing.csv) include slow recreations.
+
+[Experiment 22](slabs/README.md) lets a full 16 MiB owned-copy heap go with its last buffer. [Eight D3D12 sequences](slabs/endings.csv) showed earlier release when the last heap filled exactly, with no change in peak usage.
 
 Use the [local CSV reader](TESTING.md#compare-logs-without-sharing-raw-data) to compare the layer's accounting with Windows local and shared memory on a real run. It reads both summary lines and the more frequent host device reports.
 

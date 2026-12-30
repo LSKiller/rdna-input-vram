@@ -1,0 +1,112 @@
+diff --git a/crates/larp-gpu/src/ownedslab.rs b/crates/larp-gpu/src/ownedslab.rs
+index 50d25cf..465a9b8 100644
+--- a/crates/larp-gpu/src/ownedslab.rs
++++ b/crates/larp-gpu/src/ownedslab.rs
+@@ -265,6 +265,107 @@ mod tests {
+         Box::leak(Box::default())
+     }
+ 
++    #[test]
++    #[ignore = "isolated D3D12 diagnostic for exact and partial heap endings"]
++    fn measure_owned_slab_endings() {
++        use crate::host::wait_test_support::QueueGate;
++        use crate::hostmem::{Place, Pool, now};
++        use std::time::{Duration, Instant};
++        use windows::core::Interface;
++        use windows::Win32::Graphics::Direct3D12::*;
++
++        let host = crate::host::host().unwrap();
++        let card = || now().pools[Pool::Copies as usize][Place::Card as usize];
++        let base = card();
++        for (case, sizes) in [
++            ("partial", vec![LARGEST; 15]),
++            ("exact", vec![LARGEST; 16]),
++            ("small", vec![ALIGN; 256]),
++            ("rounded", vec![LARGEST - 1; 16]),
++            ("rollover", vec![LARGEST; 17]),
++            ("two_full", vec![LARGEST; 32]),
++            ("mixed", [ALIGN, LARGEST - ALIGN].repeat(16)),
++            ("tail_skip", [vec![LARGEST - ALIGN], vec![LARGEST; 16]].concat()),
++        ] {
++            let count = counts();
++            let mut slabs = Slabs { counts: count, now: None };
++            let mut live = Vec::new();
++            let mut heaps = 0u64;
++            for size in &sizes {
++                let (heap, offset, placed) = slabs.place(*size, || {
++                    heaps += 1;
++                    make()
++                }).unwrap();
++                let buffer = host.owned_title_buffer(*size, Some((&heap, offset))).unwrap();
++                assert!(crate::poolheap::hold(&buffer, &heap));
++                live.push((buffer, placed));
++            }
++            let peak = card() - base;
++            assert_eq!(peak, heaps * HEAP);
++            let first = &live[0].0;
++            let list = host.new_list().unwrap();
++            let bytes = 4096;
++            let input: Vec<u8> = (0..bytes).map(|i| (i * 13 + sizes.len() * 7) as u8).collect();
++            let (upload, dst) = host.upload_buffer(Pool::Upload, bytes as u64).unwrap();
++            let back = host.read_back_buffer(Pool::ReadBack, bytes as u64).unwrap();
++            let commands: ID3D12GraphicsCommandList7 = list.list.cast().unwrap();
++            // SAFETY: all buffers cover the copy. The list retains the placed buffer,
++            // and the test keeps upload and readback through fence completion.
++            unsafe {
++                std::ptr::copy_nonoverlapping(input.as_ptr(), dst, bytes);
++                upload.Unmap(0, None);
++                list.list.CopyBufferRegion(first, 0, &upload, 0, bytes as u64);
++                let transition = D3D12_BUFFER_BARRIER {
++                    SyncBefore: D3D12_BARRIER_SYNC_COPY,
++                    SyncAfter: D3D12_BARRIER_SYNC_COPY,
++                    AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
++                    AccessAfter: D3D12_BARRIER_ACCESS_COPY_SOURCE,
++                    pResource: std::mem::transmute_copy(first),
++                    Offset: 0,
++                    Size: u64::MAX,
++                };
++                commands.Barrier(&[D3D12_BARRIER_GROUP {
++                    Type: D3D12_BARRIER_TYPE_BUFFER,
++                    NumBarriers: 1,
++                    Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: &transition },
++                }]);
++                list.list.CopyBufferRegion(&back, 0, first, 0, bytes as u64);
++            }
++            list.keep(first);
++            list.close();
++            let timeout = Duration::from_secs(5);
++            // SAFETY: the live device will signal this fence after the list.
++            let fence: ID3D12Fence = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap() };
++            let gate = QueueGate::new(host, crate::queues::GRAPHICS, timeout);
++            host.run_own(&list.list, &fence, 1, None).unwrap();
++            drop(live);
++            assert!(gate.is_closed());
++            let held = card() - base;
++            assert!(held >= HEAP && held <= peak, "first heap must survive");
++            drop(gate);
++            let deadline = Instant::now() + timeout;
++            // SAFETY: the fence and readback stay alive until the data has been checked.
++            unsafe {
++                while fence.GetCompletedValue() == 0 {
++                    assert!(Instant::now() < deadline, "timed out waiting for {case}");
++                    std::thread::sleep(Duration::from_millis(1));
++                }
++                host.device.GetDeviceRemovedReason().unwrap();
++                let mut mapped = std::ptr::null_mut();
++                back.Map(0, None, Some(&mut mapped)).unwrap();
++                let out = std::slice::from_raw_parts(mapped.cast::<u8>(), bytes);
++                assert!(out == input.as_slice(), "copy mismatch in {case}");
++                back.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
++            }
++            list.release();
++            let idle = card() - base;
++            assert_eq!(idle, count.kept.load(Relaxed));
++            eprintln!("slab_sample {case},{},{heaps},{peak},{held},{idle}", sizes.len());
++            drop(slabs);
++            assert_eq!(card(), base);
++        }
++    }
++
+     #[test]
+     fn copies_are_placed_one_after_another_on_64_kib() {
+         assert_eq!(fit(0, 1), Some((0, ALIGN)));
