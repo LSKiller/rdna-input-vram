@@ -1,0 +1,106 @@
+From d4e55610bf7f391b94960615c7bef252a91605ca Mon Sep 17 00:00:00 2001
+From: LSKiller <222467431+LSKiller@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 11:18:30 +0100
+Subject: [PATCH 3/4] gpu: check copy quotas before charging placement budget
+
+Skip unsupported GPU upload heaps. Reserve each pool quota before shared budget admission, and release just that reservation on refusal. Test exact limits, overflow and interleaving.
+
+diff --git a/crates/larp-gpu/src/shadow.rs b/crates/larp-gpu/src/shadow.rs
+index fd21177..8702ea0 100644
+--- a/crates/larp-gpu/src/shadow.rs
++++ b/crates/larp-gpu/src/shadow.rs
+@@ -317,4 +317,22 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
+ }
+ 
++/// Reserve the copy's pool quota before calling `cardmem::may_place`. A successful
++/// admission counts against other copies and texture growth until the next sample.
++fn reserve_copy(live: &AtomicU64, cap: u64, size: u64, admit: impl FnOnce(u64) -> bool) -> bool {
++    if live
++        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
++            n.checked_add(size).filter(|&next| next <= cap)
++        })
++        .is_err()
++    {
++        return false;
++    }
++    if !admit(size) {
++        live.fetch_sub(size, Ordering::Relaxed);
++        return false;
++    }
++    true
++}
++
+ /// A buffer of `size` bytes in the card's memory for a title buffer's
+ /// copy, if the copy is to be there: the size is at least [`CARD_LEAST`]
+@@ -322,6 +340,5 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
+ /// host has what it takes (`Host::card_ready`).
+ fn card_for(size: u64, spilled: &mut bool) -> Option<ID3D12Resource> {
+-    let (least, most) = (CARD_LEAST, CARD_MOST);
+-    if size < least || size >= 1 << 30 {
++    if !(CARD_LEAST..(1 << 30)).contains(&size) {
+         return None;
+     }
+@@ -332,10 +349,5 @@ fn card_for(size: u64, spilled: &mut bool) -> Option<ID3D12Resource> {
+     // Only while the card has room by the layer's budget
+     // (`crate::cardmem::may_place`), and [`CARD_MOST`] at most.
+-    if !crate::cardmem::may_place(size) {
+-        *spilled = true;
+-        return None;
+-    }
+-    if CARD_BYTES[0].fetch_add(size, Ordering::Relaxed) + size > most {
+-        CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
++    if !reserve_copy(&CARD_BYTES[0], CARD_MOST, size, crate::cardmem::may_place) {
+         *spilled = true;
+         return None;
+@@ -433,11 +445,10 @@ pub(crate) fn race(kind: usize, what: impl FnOnce() -> String) {
+ fn window_mapped_for(size: u64, spilled: &mut bool) -> Option<(ID3D12Resource, *mut u8)> {
+     let host = host()?;
+-    let room = crate::cardmem::may_place(size);
+-    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > WINDOW_MAPPED_MOST {
+-        if room {
+-            MAPPED[0].fetch_sub(size, Ordering::Relaxed);
+-        }
++    if !host.card_mapped_supported() {
++        return None;
++    }
++    if !reserve_copy(&MAPPED[0], WINDOW_MAPPED_MOST, size, crate::cardmem::may_place) {
+         MAPPED[2].fetch_add(1, Ordering::Relaxed);
+-        *spilled = size >= CARD_LEAST && crate::cardmem::placeline::enabled() && host.card_mapped_supported();
++        *spilled = size >= CARD_LEAST && crate::cardmem::placeline::enabled();
+         return None;
+     }
+@@ -6182,4 +6193,34 @@ pub(crate) fn near(va: u64) -> String {
+ }
+ 
++#[cfg(test)]
++mod copy_reservation_tests {
++    use super::*;
++
++    #[test]
++    fn full_copy_pools_do_not_charge_the_card_budget() {
++        for cap in [CARD_MOST, WINDOW_MAPPED_MOST] {
++            let live = AtomicU64::new(cap - CARD_LEAST);
++            assert!(!reserve_copy(&live, cap, CARD_LEAST + 1, |_| panic!("over quota")));
++            assert!(!reserve_copy(&live, cap, u64::MAX, |_| panic!("overflow")));
++            assert_eq!(live.load(Ordering::Relaxed), cap - CARD_LEAST);
++            assert!(reserve_copy(&live, cap, CARD_LEAST, |size| size == CARD_LEAST));
++            assert_eq!(live.load(Ordering::Relaxed), cap);
++            assert!(!reserve_copy(&live, cap, 1, |_| panic!("full pool")));
++        }
++    }
++
++    #[test]
++    fn card_refusal_returns_only_the_reserved_quota() {
++        let live = AtomicU64::new(CARD_LEAST);
++        assert!(!reserve_copy(&live, CARD_MOST, CARD_LEAST, |size| {
++            assert_eq!(live.load(Ordering::Relaxed), 2 * CARD_LEAST);
++            // A second allocation can succeed while the first waits for admission.
++            assert!(reserve_copy(&live, CARD_MOST, 2 * size, |_| true));
++            false
++        }));
++        assert_eq!(live.load(Ordering::Relaxed), 3 * CARD_LEAST);
++    }
++}
++
+ /// Lock-free `card_dirty` fast path and its acquire/release protocol,
+ /// ported from LarpCity PR #5646.

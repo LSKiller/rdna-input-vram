@@ -1,0 +1,49 @@
+From 504e4cde675c8d65d81dc55791691ba517ad97b6 Mon Sep 17 00:00:00 2001
+From: LSKiller <222467431+LSKiller@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 11:18:30 +0100
+Subject: [PATCH 4/4] overlay: show alias pool usage in the full VRAM breakdown
+
+Expose large shared alias heaps through the existing F9 rows. Keep the existing size threshold, row limit and total. Include a Simplified Chinese label.
+
+diff --git a/crates/larp-gpu/src/overlay/perf.rs b/crates/larp-gpu/src/overlay/perf.rs
+index bc615f2..9ae17b9 100644
+--- a/crates/larp-gpu/src/overlay/perf.rs
++++ b/crates/larp-gpu/src/overlay/perf.rs
+@@ -176,5 +176,6 @@ fn pools(account: &crate::hostmem::Account, used: u64) -> Vec<larp_overlay::Pool
+             Pool::Upload => "Upload",
+             Pool::ReadBack => "Readback",
+-            Pool::FedHeap | Pool::Diagnostics | Pool::AliasPool => continue,
++            Pool::AliasPool => "Alias pool",
++            Pool::FedHeap | Pool::Diagnostics => continue,
+         };
+         entries.push(larp_overlay::Pool { name: larp_overlay::lang::tr(name).into(), bytes });
+@@ -942,4 +943,19 @@ mod sampler {
+         }
+ 
++        #[test]
++        fn alias_pool_is_visible_once_across_a_layout_change() {
++            let mut account = Account { pools: [[0; 2]; POOLS.len()], free: [0; 2], streamed_free: 0 };
++            account.pools[Pool::Textures as usize][0] = 2 << 30;
++            for gib in [1u64, 4, 1] {
++                account.pools[Pool::AliasPool as usize][0] = gib << 30;
++                let used = (gib + 3) << 30;
++                let rows = super::super::pools(&account, used);
++                let named = |name| rows.iter().find(|row| row.name == name).unwrap().bytes;
++                assert_eq!(named("Alias pool"), gib << 30);
++                assert_eq!(named("Other"), 1 << 30);
++                assert_eq!(rows.iter().map(|row| row.bytes).sum::<u64>(), used);
++            }
++        }
++
+         #[test]
+         fn overflow_goes_to_other_and_the_combined_share_is_sorted() {
+diff --git a/crates/larp-overlay/src/lang.rs b/crates/larp-overlay/src/lang.rs
+index 57eeb9e..4b5cc9a 100644
+--- a/crates/larp-overlay/src/lang.rs
++++ b/crates/larp-overlay/src/lang.rs
+@@ -66,4 +66,5 @@ pub fn zh(en: &str) -> Option<&'static str> {
+         // Memory pools.
+         "Streamed" => "流式纹理",
++        "Alias pool" => "别名资源池",
+         "Textures" => "纹理",
+         "Geometry" => "几何",

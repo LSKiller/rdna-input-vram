@@ -1,0 +1,63 @@
+From 0d4bae221ae29b8d8b95a0b21189abbcf660fe66 Mon Sep 17 00:00:00 2001
+From: LSKiller <222467431+LSKiller@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 11:18:30 +0100
+Subject: [PATCH 2/4] gpu: account for the XeSS frame generation swap chain
+
+Include the active XeSS swap chain when deciding whether optional GPU copies need to leave extra room on a tight budget. Use the same signal as frame input capture.
+
+diff --git a/crates/larp-gpu/src/cardmem.rs b/crates/larp-gpu/src/cardmem.rs
+index d6358b6..806e5e5 100644
+--- a/crates/larp-gpu/src/cardmem.rs
++++ b/crates/larp-gpu/src/cardmem.rs
+@@ -588,5 +588,5 @@ fn placement_room_since(f: Figures, placed: u64, upscaler: bool) -> u64 {
+ /// What the copies leave on a card under [`SHARE_UNDER`] for Ray
+ /// Reconstruction or frame generation, past the fifth: their own targets
+-/// and input copies, and what NGX and Streamline make for themselves, which
++/// and input copies, and what the vendor runtimes make for themselves, which
+ /// no pool names. An estimate, not a measurement: at a 1440p render the
+ /// guides are about 100 MB and frame generation's input copies 30 to 45 MB
+@@ -607,9 +607,17 @@ fn placement_cap(budget: u64, upscaler: bool) -> u64 {
+ /// so takes card memory of its own ([`placement_cap`]).
+ fn upscaler_on() -> bool {
+-    takes_room(crate::rr::ready(), crate::dlssfg::generated_each(), crate::nr::holds())
++    // XeSS has its own swap chain and leaves generated_each() at zero.
++    // Match dlssfg::dispatched: it still copies depth and motion vectors
++    // while this chain presents, even if interpolation pauses.
++    takes_room(
++        crate::rr::ready(),
++        crate::dlssfg::generated_each(),
++        crate::xefg::presents(),
++        crate::nr::holds(),
++    )
+ }
+ 
+-fn takes_room(rr: bool, generated: u32, nr: bool) -> bool {
+-    rr || generated > 0 || nr
++fn takes_room(rr: bool, generated: u32, xess_presents: bool, nr: bool) -> bool {
++    rr || generated > 0 || xess_presents || nr
+ }
+ 
+@@ -797,8 +805,19 @@ mod tests {
+     #[test]
+     fn neural_rendering_takes_room_as_frame_generation_does() {
+-        assert!(!takes_room(false, 0, false));
+-        assert!(takes_room(false, 0, true));
+-        assert!(takes_room(false, 1, false));
+-        assert!(takes_room(true, 0, false));
++        assert!(!takes_room(false, 0, false, false));
++        assert!(takes_room(false, 0, false, true));
++        assert!(takes_room(false, 1, false, false));
++        assert!(takes_room(true, 0, false, false));
++    }
++
++    #[test]
++    fn xess_swap_chain_keeps_room_even_with_zero_layer_generated_frames() {
++        let room = |budget, presents| {
++            let f = Figures { budget, system: budget, used: 4 * GIB };
++            placement_room_since(f, 64 << 20, takes_room(false, 0, presents, false))
++        };
++        let plain = room(EIGHT_GB_BUDGET, false);
++        assert_eq!(plain - room(EIGHT_GB_BUDGET, true), UPSCALER_ROOM);
++        assert_eq!(room(SHARE_UNDER, true), room(SHARE_UNDER, false));
+     }
+ 

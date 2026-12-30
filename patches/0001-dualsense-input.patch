@@ -1,0 +1,159 @@
+From 92a122607f4e3eecd3355061ab7dfba906bbe04e Mon Sep 17 00:00:00 2001
+From: LSKiller <222467431+LSKiller@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 11:18:30 +0100
+Subject: [PATCH 1/4] input: merge all reporting native PlayStation pads
+
+Use the same per-axis-pair and trigger arbitration as the host slots. Count input activity on every native pad and reuse both poll buffers. Cover connection order, mixed controllers and both Bluetooth report layouts.
+
+diff --git a/crates/larp-hle/src/modules/gameinput.rs b/crates/larp-hle/src/modules/gameinput.rs
+index 7b81a62..9cadcb3 100644
+--- a/crates/larp-hle/src/modules/gameinput.rs
++++ b/crates/larp-hle/src/modules/gameinput.rs
+@@ -367,8 +367,9 @@ fn fallback(keys: &[KeyState]) -> PadState {
+ /// title itself joins the devices of one player, so a second pad in the
+ /// player's hands, or lying on the desk, acts as it would there.
+-fn merged(pads: &[Option<PadState>; PADS]) -> PadState {
++fn merged(pads: &[Option<PadState>; PADS], hid_pads: &[(u64, PadState)]) -> PadState {
+     let reach = |x: f32, y: f32| x * x + y * y;
+     let mut all = PadState::default();
+-    for pad in pads.iter().flatten() {
++    let native = hid_pads.iter().map(|(_, state)| state);
++    for pad in pads.iter().flatten().chain(native) {
+         all.buttons |= pad.buttons;
+         all.left_trigger = all.left_trigger.max(pad.left_trigger);
+@@ -384,4 +385,73 @@ fn merged(pads: &[Option<PadState>; PADS]) -> PadState {
+ }
+ 
++#[test]
++fn native_hid_reads_the_second_pad_even_when_the_first_is_idle() {
++    let slots = [None; PADS];
++    let idle = (7, PadState::default());
++    let active = (
++        9,
++        PadState {
++            buttons: A | MENU,
++            left_trigger: 0.75,
++            right_y: -1.0,
++            ..Default::default()
++        },
++    );
++    assert_eq!(merged(&slots, &[idle, active]), active.1);
++    assert_eq!(merged(&slots, &[active, idle]), active.1);
++    // Disconnecting the active pad must release its buttons immediately.
++    assert_eq!(merged(&slots, &[idle]), PadState::default());
++}
++
++#[test]
++fn native_hid_usb_idle_then_bluetooth_short_and_full_reports() {
++    use playstation::{Sony, parse};
++
++    let usb = [0x01, 128, 128, 128, 128, 0, 0, 0, 8, 0, 0];
++    let idle = (7, parse(Sony::DualSense, &usb, false).unwrap());
++    assert!(!idle.1.pressed());
++    // Cross and R2 held, first in the short Bluetooth report and then in the full one.
++    let short = [0x01, 128, 128, 128, 128, 0x28, 0, 0, 0, 255];
++    let full = [0x31, 0, 128, 128, 128, 128, 0, 255, 0, 0x28, 0, 0];
++    for report in [&short[..], &full[..]] {
++        let active = (9, parse(Sony::DualSense, report, true).unwrap());
++        let state = merged(&[None; PADS], &[idle, active]);
++        assert_eq!((state.buttons, state.right_trigger), (A, 1.0));
++    }
++}
++
++#[test]
++fn native_hid_merges_buttons_trigger_maxima_and_whole_sticks_with_host_pads() {
++    let mut slots = [None; PADS];
++    slots[0] = Some(PadState {
++        buttons: X,
++        left_trigger: 1.0,
++        left_x: -1.0,
++        right_x: 0.01,
++        ..Default::default()
++    });
++    let sony = PadState {
++        buttons: B,
++        left_trigger: 0.01,
++        right_trigger: 0.5,
++        left_x: 0.01,
++        left_y: 0.01,
++        right_y: 1.0,
++        ..Default::default()
++    };
++    assert_eq!(
++        merged(&slots, &[(9, sony)]),
++        PadState {
++            buttons: X | B,
++            left_trigger: 1.0,
++            right_trigger: 0.5,
++            left_x: -1.0,
++            right_y: 1.0,
++            ..Default::default()
++        }
++    );
++    assert_eq!(merged(&slots, &[]), slots[0].unwrap());
++}
++
+ /// A pad with the keyboard's stand-in state on top: its buttons added, and
+ /// a trigger or stick the keys drive taking the keys' value while held.
+@@ -799,5 +869,6 @@ impl Hub {
+         larp_gpu::on_every_report(stats::report);
+         larp_gpu::queue::on_present(stats::presented);
+-        hub.poll();
++        let mut hid_pads = Vec::new();
++        hub.poll(&mut hid_pads);
+         std::thread::spawn(move || {
+             larp_tracy::thread_name("gameinput: poll");
+@@ -805,5 +876,5 @@ impl Hub {
+             loop {
+                 std::thread::sleep(POLL);
+-                hub.poll();
++                hub.poll(&mut hid_pads);
+             }
+         });
+@@ -842,5 +913,5 @@ impl Hub {
+ 
+     /// Reads the host once; device callbacks run on the calling thread.
+-    fn poll(&self) {
++    fn poll(&self, hid_pads: &mut Vec<(u64, PadState)>) {
+         stats::poll_begins();
+         let (pads, ps_slots, keys) = {
+@@ -858,18 +929,20 @@ impl Hub {
+         // if SDL3 didn't already open a PlayStation pad, merge native HID DualSense/DS4 input.
+         let sdl_has_ps = ps_slots.iter().any(|&p| p);
+-        let hid_ps_pad = if sdl_has_ps || playstation::mode() == playstation::Mode::Off {
+-            PS_IDS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+-            None
++        if sdl_has_ps || playstation::mode() == playstation::Mode::Off {
++            hid_pads.clear();
+         } else {
+-            let mut pads = Vec::new();
+-            playstation::pads_into(&mut pads);
+-            *PS_IDS.lock().unwrap_or_else(|e| e.into_inner()) = pads.iter().map(|&(id, _)| id).collect();
+-            pads.first().map(|&(_, pad)| pad)
+-        };
++            playstation::pads_into(hid_pads);
++        }
++        // Route rumble to the same set of native pads that contributed input.
++        {
++            let mut ids = lock(&PS_IDS);
++            ids.clear();
++            ids.extend(hid_pads.iter().map(|&(id, _)| id));
++        }
+         let any_ps_pressed = pads
+             .iter()
+             .zip(ps_slots.iter())
+             .any(|(p, &is_ps)| is_ps && p.is_some_and(|s| s.pressed()))
+-            || hid_ps_pad.is_some_and(|s| s.pressed());
++            || hid_pads.iter().any(|(_, state)| state.pressed());
+         let any_xbox_pressed = pads
+             .iter()
+@@ -893,8 +966,5 @@ impl Hub {
+             }
+         }
+-        let mut host_pad = merged(&pads);
+-        if let Some(ps) = hid_ps_pad {
+-            host_pad = with_keys(host_pad, &ps);
+-        }
++        let host_pad = merged(&pads, hid_pads);
+         let (pad, keys) = menu_input(host_pad, perf_key(keys));
+         let keys = alert_key(keys);
