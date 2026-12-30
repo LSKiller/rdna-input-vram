@@ -80,9 +80,35 @@ Run this test alone in a fresh process with a D3D12 hardware adapter. It allocat
 cargo test --locked -p larp-gpu --lib poolheap::alias_policy_tests::alias_heap_stays_counted_until_the_last_placed_resource_drops -- --ignored --exact --nocapture
 ```
 
+## Compare two test-route batches
+
+[The route comparison](tools/routes.py) reads two result directories produced by the project's `scripts/test-route.ps1`. It never launches a title. Use the same save, settings, driver, route and logging settings in both builds. Set `$env:LARP_MEM_LOG = '1'` for both runs to collect the frequent memory records. For each pass, leave the original batch directory intact so `summary.csv`, `route.txt` and `log.txt` stay together.
+
+Point the tool at two different batch directories, each containing its own `summary.csv`. The paths below are examples.
+
+```powershell
+python ..\rdna-input-vram\tools\routes.py .\results\before .\results\after |
+    Set-Content -Encoding ascii .\comparison.csv
+if ($LASTEXITCODE -eq 1) { Write-Warning 'Some pairs need attention. Check the status column.' }
+if ($LASTEXITCODE -eq 2) { throw 'Input or CSV error. Discard any partial output.' }
+```
+
+Runs match by scene name and run number. Each pair must have a successful `done` result, identical route bytes, and the same sequence of segment names. A crash log, timeout, invalid timing, missing run or changed route produces a status row without deltas. The tool cannot verify save data, game settings or drivers. A status of `missing_memory` preserves valid timing comparisons and leaves unavailable memory values blank.
+
+| Output | Meaning |
+|---|---|
+| `scene`, `run` | Numeric scene ID in first-seen order and the run number. Scene and segment names stay local. |
+| Blank `segment` | Whole-run memory summary. Peaks refer to observations and can miss brief changes. Check sample counts and minimum headroom too. |
+| Numbered `segment` | Timing rows from the project's summary in route order, including repeated markers. These cover frame count, average FPS, both low-FPS metrics and the longest frame in milliseconds. |
+| `delta` | After minus before. Lower memory use and shorter longest frames have negative deltas. Higher FPS has a positive delta. A missing measurement has no delta. |
+
+Run this first for upstream versus the three reviews, then for the reviews versus the experiment under test. Avoid attributing a whole-run memory peak to a particular segment. Inspect multiple paired runs, especially when an optimization saves memory by dropping a reusable allocation.
+
+The comparison outputs fixed labels and numeric values. It omits file paths, raw log text, settings and route commands. The tests use synthetic timing rows and representative memory records. There are no gameplay benchmark results in this repository.
+
 ## Compare logs without sharing raw data
 
-Use one UTF-8 session log per run with `card memory summary` records. The GPU code attempts a summary every 900 frames when the necessary samples are available. Intervals vary with frame rate. For a more frequent breakdown, set `$env:LARP_MEM_LOG = '1'` in the PowerShell session that launches the game. With this setting the host emits a separate line about every ten seconds and when it first detects that local usage has crossed the DXGI budget. Leave the logging option and all game settings the same in both runs.
+Use one UTF-8 or BOM-marked UTF-16 session log per run with `card memory summary` records. The GPU code attempts a summary every 900 frames when the necessary samples are available. Intervals vary with frame rate. For a more frequent breakdown, set `$env:LARP_MEM_LOG = '1'` in the PowerShell session that launches the game. With this setting the host emits a separate line about every ten seconds and when it first detects that local usage has crossed the DXGI budget. Leave the logging option and all game settings the same in both runs.
 
 Run these commands from this review repository with Python 3.10 or later. No third-party packages are needed.
 

@@ -2,8 +2,10 @@
 
 import argparse
 import csv
+import io
 import re
 import sys
+from contextlib import contextmanager
 from itertools import chain
 from pathlib import Path
 
@@ -64,6 +66,15 @@ POLICY = re.compile(
     r"target ([0-9]+) of a budget of ([0-9]+)( \(--card-budget\))?, "
     r"the use (over|under) it by ([0-9]+)(?=;|$)"
 )
+
+
+@contextmanager
+def open_log(path):
+    """Read UTF-8 logs or Windows PowerShell output with a UTF-16 BOM."""
+    with path.open("rb") as raw:
+        encoding = "utf-16" if raw.peek(2).startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig"
+        with io.TextIOWrapper(raw, encoding=encoding, errors="replace") as stream:
+            yield stream
 
 
 def number(digits):
@@ -220,7 +231,7 @@ def main(argv=None):
     writer = csv.writer(sys.stdout, lineterminator="\n")
     for run, path in enumerate(args.logs, 1):
         try:
-            with path.open(encoding="utf-8-sig", errors="replace") as log:
+            with open_log(path) as log:
                 rows = reader(log)
                 first = next(rows, None)
                 if first is None:

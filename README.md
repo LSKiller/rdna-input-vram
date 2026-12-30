@@ -54,6 +54,8 @@ For a set including #64 add `-p larp-hle` to the library tests. The isolated GPU
 
 [Experiment 22](slabs/README.md) lets a full 16 MiB owned-copy heap go with its last buffer. [Eight D3D12 sequences](slabs/endings.csv) showed earlier release when the last heap filled exactly, with no change in peak usage.
 
+The [route comparison](TESTING.md#compare-two-test-route-batches) pairs completed runs from the project’s `test-route.ps1`. It compares whole-run memory readings alongside the original per-segment frame times and flags incompatible runs.
+
 Use the [local CSV reader](TESTING.md#compare-logs-without-sharing-raw-data) to compare the layer's accounting with Windows local and shared memory on a real run. It reads both summary lines and the more frequent host device reports.
 
 ## Initial review
