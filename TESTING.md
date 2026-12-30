@@ -12,7 +12,7 @@ From a [prepared source checkout](README.md#reproduce-a-review) with Windows bui
 python ..\rdna-input-vram\tools\gpu_checks.py --expect 18
 ```
 
-With the cumulative `Detiling` set use `--expect 27`. With `OwnedSlabs` use `--expect 28`. For any individual PR or a different checkout, use `--list` to see which tests are present. The list operation builds the executable and enumerates its checks without starting a GPU test. Each requested count includes the debug check if enabled. A missing test or mismatched count makes the command fail before that suite runs.
+With the cumulative `Detiling` set use `--expect 27`. With `OwnedSlabs` use `--expect 28`. With `RayTracing` use `--expect 29`. For any individual PR or a different checkout, use `--list` to see which tests are present. The list operation builds the executable and enumerates its checks without starting a GPU test. Each requested count includes the debug check if enabled. A missing test or mismatched count makes the command fail before that suite runs.
 
 The two legacy ordering checks use `LARP_DEFER_LISTS=0` and `LARP_TILES_AFTER_COPIES=0` respectively. The small-copy check uses `LARP_PACK_COPIES=1` and the owned-slab lifetime check uses `LARP_COPY_SLAB=1`. Each setting applies only to its own test. The runner clears these overrides for the other child processes and leaves the parent environment intact.
 
@@ -22,11 +22,11 @@ The runner does not launch a title, install anything, collect controller identif
 
 ### Small adapters and systems with two GPUs
 
-The optional large tile heap check from patch 14 requires at least 10 GiB of dedicated VRAM, over 1 GiB of local budget headroom and the normal large tile path. On a smaller card use `--skip-large-heap`. This omits only that check and reports its name. For example, `--skip-large-heap --expect 27` selects 27 checks on the cumulative `OwnedSlabs` checkout. It leaves the three PRs' 18 checks unchanged. Other checks still require D3D12 support, enhanced barriers and sufficient local headroom.
+The optional large tile heap check from patch 14 requires at least 10 GiB of dedicated VRAM, over 1 GiB of local budget headroom and the normal large tile path. On a smaller card use `--skip-large-heap`. This omits only that check and reports its name. For example, `--skip-large-heap --expect 27` selects 27 checks on the cumulative `OwnedSlabs` checkout. Use `--skip-large-heap --expect 28` for `RayTracing`. It leaves the three PRs' 18 checks unchanged. Other checks still require D3D12 support, enhanced barriers and sufficient local headroom.
 
 To test a named GPU, use the [optional adapter diagnostic](tools/d3d12-test-adapter.patch) in a clean test worktree. Its code compiles only for tests. The runner requests a hardware adapter by exact DXGI description and checks the device returned by D3D12 after creation. If two adapters share a name this selects the first match. No Windows graphics preference is changed.
 
-The adapter subset includes only checks that use the layer's host device and can report which adapter ran them. The separate debug-layer check creates its own device. The example uses an integrated Radeon. Substitute the exact name on the test PC and use `--expect 6` for `Reviews` or `--expect 15` for `OwnedSlabs`.
+The adapter subset includes only checks that use the layer's host device and can report which adapter ran them. The separate debug-layer check creates its own device. The example uses an integrated Radeon. Substitute the exact name on the test PC and use `--expect 6` for `Reviews` or `--expect 15` for `OwnedSlabs`. Use `--expect 16` for `RayTracing`.
 
 ```powershell
 $tools = (Resolve-Path ..\rdna-input-vram\tools).Path

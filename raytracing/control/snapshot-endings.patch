@@ -1,0 +1,161 @@
+diff --git a/crates/larp-gpu/src/rt.rs b/crates/larp-gpu/src/rt.rs
+index d2136f4..9d08a77 100644
+--- a/crates/larp-gpu/src/rt.rs
++++ b/crates/larp-gpu/src/rt.rs
+@@ -4218,6 +4218,156 @@ fn compactable_after_build(flags: u32, updating: bool, prev_compactable: bool) -
+     flags & ALLOW_COMPACTION != 0 || (updating && prev_compactable)
+ }
+ 
++#[cfg(test)]
++#[test]
++#[ignore = "isolated D3D12 experiment, run in a fresh process"]
++fn snapshot_endings() {
++    use crate::host::wait_test_support::QueueGate;
++    use crate::hostmem::{Place, Pool, now};
++    use std::time::{Duration, Instant};
++
++    let host = host().unwrap();
++    let expected_trim = match std::env::var("RDNA_EXPECT_TRIM").as_deref() {
++        Ok("0") => false,
++        Ok("1") => true,
++        _ => panic!("set RDNA_EXPECT_TRIM to 0 for control or 1 for patched"),
++    };
++    let card = || now().pools[Pool::RayTracing as usize][Place::Card as usize];
++    let tick = || {
++        let flight = host.new_list().unwrap();
++        flight.close();
++        host.execute(&[&flight]);
++        flight.release();
++    };
++    // Exercise the real one-second sweep and its optional delayed retirement.
++    let sweep = || {
++        std::thread::sleep(Duration::from_millis(1050));
++        tick();
++    };
++    let drain = || {
++        for _ in 0..68 {
++            tick();
++        }
++    };
++    let wait = |expected| {
++        let deadline = Instant::now() + Duration::from_secs(3);
++        while card() > expected && Instant::now() < deadline {
++            std::thread::sleep(Duration::from_millis(1));
++        }
++        assert_eq!(card(), expected);
++    };
++    // Keep the 2 MiB append-only upload slab out of the comparison.
++    crate::host::now_ms();
++    assert_eq!(live().entries, 0);
++    let base = card();
++    const MIB: u64 = 1 << 20;
++    for (case, n, size, queued, external) in [
++        ("committed", 1, 40 * MIB, false, false),
++        ("placed", 12, MIB, false, false),
++        ("shared_slab", 3, MIB, true, false),
++        ("queued_committed", 1, 40 * MIB, true, false),
++        ("other_owner", 4, MIB, false, true),
++    ] {
++        let list = host.new_list().unwrap();
++        let mut words = Vec::new();
++        let mut names = Vec::new();
++        for i in 0..n {
++            let lease = Arc::new(Lease::take(size, false).unwrap());
++            let name = 0x20000000 + i * (64 * MIB);
++            words.extend([name, lease.gpu]);
++            names.push(name);
++            let structure = Structure {
++                resource: lease.resource.clone(), gpu: lease.gpu, size, lease: Some(lease),
++                span: None, top: false, updatable: false, build_flags: 0, geom_sig: 0,
++                holds: None, prev_holds: None, prev_span: None, build_gen: i + 1,
++                range: None, ranges: None, compactable: false, compacted: None, updated: None,
++                recorded: Recorded::on(&list), in_place_ready: false, prev_live: None, earlier: Vec::new(),
++            };
++            assert!(put(map().get_or_insert_with(BTreeMap::new), name, structure).is_none());
++        }
++        let snapshot = live();
++        assert_eq!(snapshot.entries as u64, n);
++        assert_eq!(snapshot.holds.leases.len() as u64, n);
++        let full = card();
++        let reserved = if size > slab_size() / 2 {
++            n * size
++        } else {
++            (n * size).next_multiple_of(slab_size())
++        };
++        assert_eq!(full - base, reserved);
++        if case == "committed" {
++            sweep();
++            assert!(Arc::ptr_eq(&snapshot, &live()), "must keep a current table");
++        }
++        let owner = external.then(|| snapshot.holds.clone());
++        let bytes = n * 16;
++        let readback = queued.then(|| {
++            keep_holds(&list, &snapshot.holds);
++            let [address, _] = upload_instance_table(&list, &snapshot).unwrap();
++            let slab = &snapshot.gpu.as_ref().unwrap().slab;
++            let source = slab.resource.as_ref().unwrap();
++            let output = host.read_back_buffer(Pool::ReadBack, bytes).unwrap();
++            // SAFETY: this immutable table fits its upload slice. The list
++            // keeps its source. The readback lives until the fence completes.
++            unsafe { list.list.CopyBufferRegion(&output, 0, source, address - slab.gpu, bytes) };
++            output
++        });
++        list.close();
++        let weak = Arc::downgrade(&snapshot);
++        drop(snapshot);
++        for name in names {
++            drop(gone(map().as_mut().unwrap(), name).unwrap());
++        }
++        assert_eq!(card(), full);
++        assert!(weak.upgrade().is_some());
++        // No subsequent TLAS or live() request until after the final reading.
++        sweep();
++        assert_eq!(weak.upgrade().is_none(), expected_trim);
++        let first = card() - base;
++        let after_sweep = slabs().leased;
++        assert_eq!(after_sweep, if expected_trim && !queued && !external { 0 } else { n * size });
++        if let Some(output) = readback {
++            let timeout = Duration::from_secs(5);
++            // SAFETY: the live device signals this fence following our list.
++            let fence: ID3D12Fence = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap() };
++            let gate = QueueGate::new(host, crate::queues::GRAPHICS, timeout);
++            host.run_own(&list.list, &fence, 1, None).unwrap();
++            assert!(gate.is_closed());
++            assert_eq!(card(), full);
++            drop(gate);
++            let deadline = Instant::now() + timeout;
++            // SAFETY: the CPU reads a completed copy of exactly the table length.
++            unsafe {
++                while fence.GetCompletedValue() == 0 {
++                    assert!(Instant::now() < deadline, "GPU timeout");
++                    std::thread::sleep(Duration::from_millis(1));
++                }
++                host.device.GetDeviceRemovedReason().unwrap();
++                let mut mapped = std::ptr::null_mut();
++                output.Map(0, None, Some(&mut mapped)).unwrap();
++                let result = std::slice::from_raw_parts(mapped.cast::<u64>(), words.len()).to_vec();
++                output.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
++                assert_eq!(result, words);
++            }
++            assert_eq!(card(), full);
++        }
++        list.release();
++        if external {
++            drain();
++            assert_eq!(card(), full);
++        }
++        drop(owner);
++        drain();
++        wait(if expected_trim { base } else { full });
++        eprintln!("snapshot,{case},{n},{size},{},{after_sweep},{first},{},{}",
++            full - base, card() - base, if queued { bytes } else { 0 });
++        assert_eq!(live().entries, 0);
++        drain();
++        wait(base);
++        assert_eq!(slabs().leases, 0);
++    }
++}
++
+ #[cfg(test)]
+ mod slab_tests {
+     use super::*;

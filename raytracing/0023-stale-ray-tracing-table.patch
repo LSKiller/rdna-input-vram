@@ -1,0 +1,125 @@
+From 13767b9fea1b31349a9029ef41d6a6a49c646e8d Mon Sep 17 00:00:00 2001
+From: LSKiller <222467431+LSKiller@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 14:13:56 +0100
+Subject: [PATCH 23] Release stale ray tracing table holds on the host sweep
+
+A bottom-level change invalidates the last table. If there is no later top-level build, its cache reference can keep every old buffer, lease and span. Try the cache lock once per sweep and check the generation while holding it. Drop the displaced reference after unlocking. Current tables, earlier top levels and recorded lists keep their normal ownership.
+---
+ crates/larp-gpu/src/host.rs |  1 +
+ crates/larp-gpu/src/rt.rs   | 91 +++++++++++++++++++++++++++++++++++++
+ 2 files changed, 92 insertions(+)
+
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 8229efa..dab3b16 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -737,6 +737,7 @@ fn sweep() {
+     {
+         return;
+     }
++    crate::rt::trim_live_cache();
+     crate::pipeline::save_lists_soon();
+     crate::drivercache::start();
+     crate::shadow::let_go_idle();
+diff --git a/crates/larp-gpu/src/rt.rs b/crates/larp-gpu/src/rt.rs
+index d2136f4..9a34b0d 100644
+--- a/crates/larp-gpu/src/rt.rs
++++ b/crates/larp-gpu/src/rt.rs
+@@ -1662,6 +1662,97 @@ fn live() -> Arc<Live> {
+     live
+ }
+ 
++/// If bottom levels change after the last top-level build, no later call to
++/// `live` may come to displace the old snapshot and its buffers.
++/// Check the generation under the cache lock, just as a rebuild does.
++/// Do not wait for a reader or a build on the submission thread.
++fn take_stale_table<T>(
++    cache: &std::sync::RwLock<Option<(u64, T)>>,
++    bottoms: &AtomicU64,
++) -> Option<(u64, T)> {
++    let mut slot = cache.try_write().ok()?;
++    slot.take_if(|(at, _)| *at != bottoms.load(Ordering::Acquire))
++}
++
++/// Release only the cache's reference, outside its lock. Existing top
++/// levels and lists retain their own holds, just as on replacement in `live`.
++pub(crate) fn trim_live_cache() {
++    drop(take_stale_table(&LIVE, &BOTTOMS));
++}
++
++#[cfg(test)]
++#[test]
++fn stale_table_skips_busy_slots_and_preserves_a_rebuilt_snapshot() {
++    let generation = AtomicU64::new(1);
++    let held = Arc::new(1);
++    let weak = Arc::downgrade(&held);
++    let slot = std::sync::RwLock::new(Some((1, held.clone())));
++    let trim = || take_stale_table(&slot, &generation);
++    assert!(trim().is_none());
++    let reader = slot.read().unwrap();
++    generation.store(2, Ordering::Release);
++    assert!(trim().is_none());
++    drop(reader);
++    {
++        let mut writer = slot.write().unwrap();
++        assert!(trim().is_none());
++        *writer = Some((2, Arc::new(2)));
++    }
++    assert!(
++        trim().is_none(),
++        "a skipped sweep must recheck the generation"
++    );
++    assert_eq!(weak.strong_count(), 1);
++    generation.store(3, Ordering::Release);
++    let (_, old) = trim().unwrap();
++    assert_eq!(*old, 2);
++    assert!(slot.try_read().unwrap().is_none());
++    assert!(trim().is_none());
++}
++
++#[cfg(test)]
++#[test]
++#[ignore = "D3D12, run in a fresh process"]
++fn stale_table_preserves_the_list_lease() {
++    let host = host().unwrap();
++    let list = host.new_list().unwrap();
++    let lease = Arc::new(
++        Lease::take_with(1 << 20, false, false, 4 << 20, |bytes| {
++            host.uav_buffer(crate::hostmem::Pool::RayTracing, bytes)
++        })
++        .unwrap(),
++    );
++    let weak = Arc::downgrade(&lease);
++    let snapshot = Arc::new(Live {
++        table: vec![1, lease.gpu],
++        offsets: vec![NONE],
++        entries: 1,
++        gpu: None,
++        ranges: Arc::new(Vec::new()),
++        holds: Arc::new(Holds {
++            buffers: vec![lease.resource.clone()],
++            leases: vec![lease],
++            spans: Vec::new(),
++        }),
++    });
++    let generation = BOTTOMS.load(Ordering::Acquire);
++    assert!(
++        LIVE.write()
++            .unwrap()
++            .replace((generation, snapshot))
++            .is_none()
++    );
++    trim_live_cache();
++    keep_holds(&list, &live().holds);
++    list.close();
++    BOTTOMS.fetch_add(1, Ordering::Release);
++    trim_live_cache();
++    assert!(LIVE.try_read().unwrap().is_none());
++    assert!(weak.upgrade().is_some(), "the list still owns these ranges");
++    list.release();
++    assert!(weak.upgrade().is_none());
++}
++
+ /// The instances in a build call can use one immutable upload until the
+ /// BLAS map changes. Keep the snapshot alive so its identity cannot be
+ /// reused for a different table.

@@ -26,6 +26,7 @@ ADAPTER_CHECKS = (
     "rr::convert::tests::title_mask_skips_fallback_until_the_input_is_unavailable",
     "detile_gpu::tests::pressure_trim_keeps_one_warm_detile_buffer",
     "ownedslab::tests::full_owned_slab_follows_the_last_buffer_held_by_a_list",
+    "rt::stale_table_preserves_the_list_lease",
 )
 CHECKS = tuple(sorted(ADAPTER_CHECKS + (
     "copyback::readbacks::tests::a_shader_write_right_before_the_copy_lands_on_hardware",

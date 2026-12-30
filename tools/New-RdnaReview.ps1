@@ -3,7 +3,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Destination,
-    [ValidateSet('DualSense', 'VramLifetime', 'VramCleanup', 'Reviews', 'Streaming', 'Buffers', 'Reconstruction', 'Detiling', 'OwnedSlabs')]
+    [ValidateSet('DualSense', 'VramLifetime', 'VramCleanup', 'Reviews', 'Streaming', 'Buffers', 'Reconstruction', 'Detiling', 'OwnedSlabs', 'RayTracing')]
     [string]$Set = 'Reviews',
     [string]$Source = '.'
 )
@@ -32,6 +32,7 @@ $trees = @{
     Reconstruction = 'c813b14cdd3521c243ba252936b54c694c9d0952'
     Detiling = 'fdd90442138e7efa553b8d8f090ad6a65bb7e603'
     OwnedSlabs = 'b94f06a4c34677219db39ba214dab85bb3b76c17'
+    RayTracing = '0bec5b24c71f764ea06a88ef7a095aeaa8802bd0'
 }
 $series = @{
     DualSense = @(
@@ -69,9 +70,12 @@ $series = @{
     OwnedSlabs = @(
         'slabs/0022-full-owned-heap.patch'
     )
+    RayTracing = @(
+        'raytracing/0023-stale-ray-tracing-table.patch'
+    )
 }
 $series.Reviews = @($series.DualSense + $series.VramLifetime | Sort-Object) + $series.VramCleanup
-$order = @('Reviews', 'Streaming', 'Buffers', 'Reconstruction', 'Detiling', 'OwnedSlabs')
+$order = @('Reviews', 'Streaming', 'Buffers', 'Reconstruction', 'Detiling', 'OwnedSlabs', 'RayTracing')
 $stages = if ($Set -in $order) {
     foreach ($stage in $order) {
         $stage
