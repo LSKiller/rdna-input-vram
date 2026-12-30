@@ -15,6 +15,8 @@ Use the same settings on the base and patch 01. Start with native PlayStation HI
 
 Record device models, transport, connection order, input backend and the first action that fails. Report any mismatch between buttons, prompts, vibration and triggers separately. There is still one logical player.
 
+For patch 05, use a test transport that can fail one output write. Start both motors, stop either one and fail that report. Check for one retry on the next read cycle. Repeat while changing the other motor speed and releasing a trigger. The newest speed should win and a repeated failure at unchanged speeds should stay bounded.
+
 ## VRAM
 
 Keep the GPU, driver, resolution, quality preset, warmed caches and camera route fixed. Record the effective budget, shared memory, frame-time spikes and display mode. Alternate base and patched runs and repeat each configuration at least three times. Use the same length and patch 04 on both sides when comparing F9 readings.
@@ -25,6 +27,16 @@ Keep the GPU, driver, resolution, quality preset, warmed caches and camera route
 4. **Object distance.** For [report 38](https://git.gtahub.st/VGLALALA/vodka-rdna/issues/38), reset Object distance to its default before comparing Draw distance 20% and 150%. Then hold Draw distance fixed and compare object settings 1 and 4. An explicit `lod_scale` overrides that component of the composite control in `crates/larp-hle/src/settings.rs:1104–1119,1864–1877`.
 
 The full F9 display can show **Alias pool** among its six rows when large enough. This counts allocated heap bytes. Physical residency can differ. The existing threshold of about 0.1 GiB and grouping into Other still apply.
+
+For patch 06 compare the same change in render dimensions with frame generation active. For patch 07 repeat a scene reset where reservations can reuse addresses. Include patch 08 on both sides. Compare layout counts and outside bytes at matching points after settling.
+
+### Isolated heap test
+
+Run this test alone in a fresh process with a D3D12 hardware adapter. It allocates one small heap and two placed resources. It needs no game data.
+
+```powershell
+cargo test --locked -p larp-gpu --lib poolheap::alias_policy_tests::alias_heap_stays_counted_until_the_last_placed_resource_drops -- --ignored --exact --nocapture
+```
 
 ## Compare logs without sharing raw data
 
@@ -39,5 +51,9 @@ python -m unittest discover -s tools -v
 ```
 
 Run numbers follow the input order. Columns ending in `_mb` and the named pools are in MiB, matching the source's byte shift. Headroom is the effective budget minus usage from the same observation. A negative value means usage exceeded that budget. An empty field means the counter was absent. The peak is the highest sampled value. The script skips records without both card usage and budget and reports an error for a log with no usable records.
+
+Patch 08 adds three optional fields to each summary. `alias_layouts_made` counts completed layouts since startup, `alias_cached_mb` covers the layouts still cached and `alias_outside_mb` covers tagged heap bytes outside that cache. If outside bytes spike then fall, check how long retirement takes. If they keep increasing after repeated identical cycles, investigate which placed resources or queued work still hold those heaps. A rise in cached bytes with a stable outside value points to a different question about layout size or count.
+
+The script preserves missing samples as blanks. `layout_samples` counts valid outside measurements. The `placed_evicted_held` column is another queue's object count and must not be added to byte values. The pool list and layout sample are taken separately. Rounding and a concurrent release can produce small discrepancies.
 
 For feedback, include the base revision, patch numbers, configuration, actions, expected and actual behavior, the CSV rows and any frame-time regressions. Keep full logs local and review any additional excerpts for private information.

@@ -8,10 +8,14 @@ from pathlib import Path
 
 
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
-FIELD = re.compile(r"\b(card_mb|budget_mb|target_mb|kept_mb|heaps_mb|taken_mb|level)\s*=\s*(\d+)\b")
+FIELD = re.compile(
+    r"\b(card_mb|budget_mb|target_mb|kept_mb|heaps_mb|taken_mb|level|placed_evicted_held|"
+    r"alias_layouts_made|alias_cached_mb|alias_outside_mb)\s*=\s*(\d+)\b"
+)
 POOL = re.compile(r"\b(AliasPool|Copies|FrameGen|Streamed)\s+(\d+)\b")
 COLUMNS = ("card_mb", "budget_mb", "headroom_mb", "AliasPool", "Copies", "FrameGen",
-           "Streamed", "target_mb", "heaps_mb", "taken_mb", "kept_mb", "level")
+           "Streamed", "target_mb", "heaps_mb", "taken_mb", "kept_mb", "level",
+           "alias_layouts_made", "alias_cached_mb", "alias_outside_mb", "placed_evicted_held")
 
 
 def samples(lines):
@@ -40,6 +44,10 @@ def summary(rows):
         "first_alias_mb": rows[0].get("AliasPool"),
         "last_alias_mb": rows[-1].get("AliasPool"),
         "peak_alias_mb": max((r["AliasPool"] for r in rows if "AliasPool" in r), default=None),
+        "layout_samples": sum("alias_outside_mb" in r for r in rows),
+        "first_outside_mb": rows[0].get("alias_outside_mb"),
+        "last_outside_mb": rows[-1].get("alias_outside_mb"),
+        "peak_outside_mb": max((r["alias_outside_mb"] for r in rows if "alias_outside_mb" in r), default=None),
     }
 
 

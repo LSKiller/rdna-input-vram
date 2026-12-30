@@ -1,0 +1,156 @@
+From 5d0ac808ec1c666889528e843a25245b01c2c8fc Mon Sep 17 00:00:00 2001
+From: LSKiller <222467431+LSKiller@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 11:27:23 +0100
+Subject: [PATCH 8/8] gpu: measure alias heaps outside the layout cache
+
+Read the live heap counter under a nonblocking layout lock once per memory summary. Include a hardware test that retains one D3D12 heap through two placed resources.
+
+diff --git a/crates/larp-gpu/src/cardmem.rs b/crates/larp-gpu/src/cardmem.rs
+index 806e5e5..9f616bb 100644
+--- a/crates/larp-gpu/src/cardmem.rs
++++ b/crates/larp-gpu/src/cardmem.rs
+@@ -499,5 +499,9 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
+     // lists, and the process's own memory.
+     let [placed, placed_hosted, placed_bytes] = crate::resource::placed_census();
++    let alias = crate::poolheap::sample();
+     tracing::info!(
++        alias_layouts_made = alias.map(|s| s.layouts_made),
++        alias_cached_mb = alias.map(|s| mb(s.cached)),
++        alias_outside_mb = alias.map(|s| mb(s.outside)),
+         placed_textures = placed,
+         placed_hosted,
+diff --git a/crates/larp-gpu/src/hostmem.rs b/crates/larp-gpu/src/hostmem.rs
+index b3d6572..af02212 100644
+--- a/crates/larp-gpu/src/hostmem.rs
++++ b/crates/larp-gpu/src/hostmem.rs
+@@ -172,4 +172,10 @@ static IN_HEAPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+ static UNTAGGED: AtomicU64 = AtomicU64::new(0);
+ 
++/// One atomic read for the alias layout census. Avoid consulting the texture
++/// allocator while the layout lock is held.
++pub(crate) fn alias_heap_bytes() -> u64 {
++    BYTES[Pool::AliasPool as usize][Place::Card as usize].load(Ordering::Relaxed)
++}
++
+ fn add(pool: Pool, place: Place, bytes: u64) {
+     BYTES[pool as usize][place as usize].fetch_add(bytes, Ordering::Relaxed);
+diff --git a/crates/larp-gpu/src/poolheap.rs b/crates/larp-gpu/src/poolheap.rs
+index c373197..62b4497 100644
+--- a/crates/larp-gpu/src/poolheap.rs
++++ b/crates/larp-gpu/src/poolheap.rs
+@@ -133,4 +133,5 @@ struct Layout {
+     placement: u64,
+     heaps: Vec<ID3D12Heap>,
++    heap_bytes: u64,
+     places: HashMap<usize, Place>,
+ }
+@@ -897,5 +898,5 @@ fn try_layout(
+         .map(|(i, (o, tiles))| (o.address, Place { heap: heap_of[i], offset: offsets[i], desc: o.desc, tiles }))
+         .collect();
+-    Ok(Layout { range, placement, heaps, places })
++    Ok(Layout { range, placement, heaps, heap_bytes: held, places })
+ }
+ 
+@@ -1235,4 +1236,27 @@ fn castable_info(host: &crate::host::Host, desc: &D3D12_RESOURCE_DESC, casts: &[
+ }
+ 
++/// A point-in-time comparison of cached layouts and all tagged alias heaps.
++/// A resource can still own its heap after its layout leaves the cache.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) struct AliasSample {
++    pub(crate) layouts_made: u64,
++    pub(crate) cached: u64,
++    pub(crate) outside: u64,
++}
++
++fn alias_sample(layouts: &[Layout], tagged: u64, layouts_made: u64) -> Option<AliasSample> {
++    let cached = layouts.iter().map(|l| l.heap_bytes).sum();
++    // A missing private-data tag can leave fewer counted bytes than cached.
++    let outside = tagged.checked_sub(cached)?;
++    Some(AliasSample { layouts_made, cached, outside })
++}
++
++/// Skip a busy sample instead of stalling a frame or inspecting a partial rebuild.
++pub(crate) fn sample() -> Option<AliasSample> {
++    let guard = STATE.try_lock().ok()?;
++    let layouts = guard.as_ref().map_or(&[][..], |s| s.layouts.as_slice());
++    alias_sample(layouts, crate::hostmem::alias_heap_bytes(), COUNT[LAID_OUT].load(Relaxed))
++}
++
+ /// The diagnostics report's line.
+ #[cfg(feature = "diagnostics")]
+@@ -1349,4 +1373,74 @@ mod alias_policy_tests {
+     use crate::cardmem::Figures;
+ 
++    #[test]
++    fn alias_sample_sums_every_cached_layout_and_rejects_missing_bytes() {
++        let layout = |heap_bytes| Layout {
++            range: (0, 1),
++            placement: 1,
++            heaps: Vec::new(),
++            heap_bytes,
++            places: HashMap::new(),
++        };
++        let cache = [layout(2 << 20), layout(3 << 20)];
++        assert_eq!(
++            alias_sample(&cache, 7 << 20, 4),
++            Some(AliasSample { layouts_made: 4, cached: 5 << 20, outside: 2 << 20 })
++        );
++        assert_eq!(alias_sample(&cache, 4 << 20, 4), None);
++        assert_eq!(alias_sample(&[], 0, 0).unwrap().outside, 0);
++    }
++
++    #[test]
++    #[ignore = "requires an isolated hardware D3D12 process for alias heap accounting"]
++    fn alias_heap_stays_counted_until_the_last_placed_resource_drops() {
++        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON;
++        use windows::Win32::Graphics::Dxgi::{
++            CreateDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_FLAGS,
++            IDXGIAdapter1, IDXGIFactory4,
++        };
++        let device = &crate::host::host().expect("D3D12 device").device;
++        // SAFETY: query the live device's adapter and its description.
++        let adapter = unsafe {
++            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
++            let adapter: IDXGIAdapter1 = factory.EnumAdapterByLuid(device.GetAdapterLuid()).unwrap();
++            adapter.GetDesc1().unwrap()
++        };
++        assert_eq!(adapter.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32, 0);
++        eprintln!("Adapter {}", String::from_utf16_lossy(&adapter.Description).trim_end_matches('\0'));
++        let desc = D3D12_HEAP_DESC {
++            SizeInBytes: 2 << 20,
++            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
++            Alignment: PAGE as u64,
++            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
++        };
++        let before = sample().unwrap();
++        let mut heap: Option<ID3D12Heap> = None;
++        // SAFETY: an aligned default heap and a live output slot.
++        unsafe { device.CreateHeap(&desc, &mut heap) }.unwrap();
++        let heap = heap.unwrap();
++        crate::hostmem::heap(crate::hostmem::Pool::AliasPool, &heap);
++        let place = |offset| {
++            let mut resource: Option<ID3D12Resource> = None;
++            // SAFETY: two disjoint 1 MiB buffers, never submitted to a queue.
++            unsafe {
++                device.CreatePlacedResource(
++                    &heap, offset, &buffer_desc(1 << 20), D3D12_RESOURCE_STATE_COMMON,
++                    None, &mut resource,
++                )
++            }.unwrap();
++            let resource = resource.unwrap();
++            assert!(hold(&resource, &heap));
++            resource
++        };
++        let first = place(0);
++        let second = place(1 << 20);
++        drop(heap);
++        assert_eq!(sample().unwrap().outside, before.outside + desc.SizeInBytes);
++        drop(first);
++        assert_eq!(sample().unwrap().outside, before.outside + desc.SizeInBytes);
++        drop(second);
++        assert_eq!(sample().unwrap(), before);
++    }
++
+     fn fixture(policy: AliasPolicy, tiled: bool) -> (Vec<Vec<[usize; 2]>>, Vec<Vec<bool>>) {
+         // The first two share all their pages. The third shares only

@@ -1,0 +1,109 @@
+From dcc46f4030f4dea90ed816e76d8be0120e2a6972 Mon Sep 17 00:00:00 2001
+From: LSKiller <222467431+LSKiller@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 11:24:44 +0100
+Subject: [PATCH 7/8] gpu: validate the alias reservation before pruning
+ layouts on a miss
+
+An older request may wait behind a new placement at the same address. Recheck the observed range and generation under the reservation read lock before touching the cache.
+
+diff --git a/crates/larp-gpu/src/poolheap.rs b/crates/larp-gpu/src/poolheap.rs
+index e99eca4..c373197 100644
+--- a/crates/larp-gpu/src/poolheap.rs
++++ b/crates/larp-gpu/src/poolheap.rs
+@@ -275,5 +275,5 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Where> {
+         // the title freed: their heaps stay with what is still placed in
+         // them.
+-        let live = crate::regions::pool_ranges();
++        let live = crate::regions::live_pool_ranges_for(range, placement)?;
+         s.layouts.retain(|l| l.placement == placement && live.contains(&l.range));
+         s.refused.retain(|r| r.2 == placement && live.contains(&(r.0, r.1)));
+diff --git a/crates/larp-gpu/src/regions.rs b/crates/larp-gpu/src/regions.rs
+index 1402ad4..9361958 100644
+--- a/crates/larp-gpu/src/regions.rs
++++ b/crates/larp-gpu/src/regions.rs
+@@ -218,4 +218,24 @@ impl OwnedTable {
+     }
+ 
++    fn pool_ranges(&self) -> Vec<(usize, usize)> {
++        self.map
++            .iter()
++            .filter(|(_, v)| v.1 == Owner::Pool)
++            .map(|(&s, v)| (s, v.0))
++            .collect()
++    }
++
++    fn live_pool_ranges_for(
++        &self,
++        range: (usize, usize),
++        placement: u64,
++        current: u64,
++    ) -> Option<Vec<(usize, usize)>> {
++        if placement != current || self.map.get(&range.0) != Some(&(range.1, Owner::Pool)) {
++            return None;
++        }
++        Some(if self.pool_count == 1 { vec![range] } else { self.pool_ranges() })
++    }
++
+     fn recompute_bounds(&mut self) {
+         self.disjoint = true;
+@@ -495,10 +515,5 @@ impl OwnedIndex {
+             }
+         }
+-        self.read()
+-            .map
+-            .iter()
+-            .filter(|(_, v)| v.1 == Owner::Pool)
+-            .map(|(&s, v)| (s, v.0))
+-            .collect()
++        self.read().pool_ranges()
+     }
+ 
+@@ -972,4 +987,12 @@ pub(crate) fn pool_ranges() -> Vec<(usize, usize)> {
+ }
+ 
++/// On a layout miss, check the placement and reservation together before
++/// pruning layouts. A request can have waited behind a newer placement at
++/// the same address. `own` changes both under the write lock.
++pub(crate) fn live_pool_ranges_for(range: (usize, usize), placement: u64) -> Option<Vec<(usize, usize)>> {
++    let owned = OWNED.read();
++    owned.live_pool_ranges_for(range, placement, pool_placements())
++}
++
+ /// The alias pool's reservations the title has made ([`own`]): one for each
+ /// time it places the pool, the first and at every frame reset.
+@@ -1903,4 +1926,35 @@ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn layout_miss_rechecks_placement_even_when_the_range_is_reused() {
++        let mut table = OwnedTable::new();
++        let range = (0x1000, 0x5000);
++        assert_eq!(table.live_pool_ranges_for(range, 1, 1), None);
++        table.map.insert(range.0, (range.1, Owner::Pool));
++        table.recompute_bounds();
++        assert_eq!(table.live_pool_ranges_for(range, 1, 1), Some(vec![range]));
++        // A delayed request from before the reset must not prune the new layout.
++        assert_eq!(table.live_pool_ranges_for(range, 1, 2), None);
++        assert_eq!(table.live_pool_ranges_for(range, 2, 2), Some(vec![range]));
++        table.map.insert(range.0, (range.1, Owner::Taken));
++        table.recompute_bounds();
++        assert_eq!(table.live_pool_ranges_for(range, 2, 2), None);
++    }
++
++    #[test]
++    fn layout_miss_rejects_a_superseded_range_and_keeps_all_live_segments() {
++        let mut table = OwnedTable::new();
++        table.map.insert(0x1000, (0x2000, Owner::Pool));
++        table.map.insert(0x2000, (0x3000, Owner::Taken));
++        table.map.insert(0x3000, (0x5000, Owner::Pool));
++        table.recompute_bounds();
++        // Cutting an existing pool can change its bounds without a new placement.
++        assert_eq!(table.live_pool_ranges_for((0x1000, 0x5000), 2, 2), None);
++        let live = [(0x1000, 0x2000), (0x3000, 0x5000)];
++        for range in live {
++            assert_eq!(table.live_pool_ranges_for(range, 2, 2), Some(live.to_vec()));
++        }
++    }
++
+     #[test]
+     fn owned_index_pool_taken_and_bounds_exactness() {

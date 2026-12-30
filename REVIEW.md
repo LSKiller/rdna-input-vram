@@ -41,21 +41,44 @@ The [historical FSR report](https://git.gtahub.st/github/VGLALALA--vodka-rdna/is
 
 `larp-gpu/src/poolheap.rs:227–242,265–290` gives placed resources a reference to their heap and prunes superseded layouts during placement. One remaining reference can keep a heap alive. A growing total alone cannot identify its owner. No patch forces a release or changes GPU synchronization. If the count keeps growing on repeated identical cycles, trace layout generations, remaining resource owners and completed fences before changing lifetime rules.
 
+## 5. A lost stop command can leave a motor running
+
+The native reader in `larp-hle/src/modules/gameinput/playstation.rs:1797–1824` recorded the requested speeds even on a failed write. A subsequent idle report needed no further output, so a failed stop could persist until the next effect. [Patch 05](patches/0005-motor-stop.patch) arms one retry only for a nonzero-to-zero transition in either transmitted high byte. It uses the newest speeds on the next reader cycle and shares a retry with a pending trigger release. A second failure at the same speeds cannot spin. A disconnected device still cannot receive a report.
+
+## 6. Avoid overlapping idle and replacement texture pairs
+
+`larp-gpu/src/dlssfg.rs:650–673,741–776` chooses an idle slot with a mismatched shape, then allocates both replacement textures while the old pair is still held by the pool. On failure it keeps the obsolete pair through the next attempt.
+
+[Patch 06](patches/0006-frame-input-resize.patch) drops the selected sole-owner entry first. If either allocation fails, the vacancy is available for retry. The pool still reuses matching objects, leaves busy entries alone and limits capacity to 12. Other COM references and driver behavior determine when physical memory becomes available. This path applies when frame inputs are being captured. It cannot explain every FSR-only report.
+
+## 7. A delayed request can prune a newer layout
+
+In `larp-gpu/src/poolheap.rs:265–285`, a request can read placement A, wait for the state lock while another request builds placement B at the same address, then discard B while handling its own miss. [Patch 07](patches/0007-stale-layout.patch) rechecks the observed generation, exact range and owner under a short reservation read lock before pruning. Stale misses take the existing fallback. The guard drops before heap creation. Cache hits retain their original path.
+
+The tests simulate address reuse, a missing range and a split reservation. They establish the guard's decision for those states. The frequency and cost of the race in a live workload are unknown.
+
+## 8. Count shared heaps outside the layout cache
+
+[Patch 08](patches/0008-alias-lifetime.patch) records each layout's allocated heap size at creation. During a card memory summary it tries the layout lock without waiting, adds the cached sizes and compares them with the live heap counter. The counter falls when D3D12 releases the accounting tag. A busy lock or a counter smaller than the cached sum omits the sample. Missing tags can still undercount memory.
+
+The hardware test created one 2 MiB default heap with two 1 MiB placed buffers on an AMD Radeon RX 9070 XT. After dropping the direct heap reference, both buffers kept the heap counted. Releasing the first left the same 2 MiB counted. Releasing the second returned the counter to its baseline. This checks the actual accounting and ownership mechanism without submitting draws. It does not identify a live game's remaining owners.
+
 ## Automated verification
 
 Windows x64, MSVC target, Rust 1.98.1, locked dependencies. Tests used the debug test profile with debug symbols disabled. The baseline ran the overlay suite separately.
 
-| Library | Base passed | Patched passed | Ignored on each | Failed |
+| Library | Base passed | Patches 01–04 | Patches 01–08 | Ignored by default with 01–08 |
 |---|---:|---:|---:|---:|
-| larp-hle | 283 | 286 | 2 | 0 |
-| larp-gpu | 896 | 900 | 24 | 0 |
-| larp-overlay | 49 | 49 | 0 | 0 |
-| **Total** | **1,228** | **1,235** | **26** | **0** |
+| larp-hle | 283 | 286 | 288 | 2 |
+| larp-gpu | 896 | 900 | 905 | 25 |
+| larp-overlay | 49 | 49 | 49 | 0 |
+| **Total** | **1,228** | **1,235** | **1,242** | **27** |
 
-- Each patch passed an independent `git apply --check --whitespace=error` on the base. Applying the complete series with `git am` reproduced the tested tree `55e4e055c60d3ee167bcd72b8b4e780948afb345`.
-- The replayed tree passed all 1,235 enabled library tests again. The same 26 tests were marked ignored.
+- Each patch passed an independent `git apply --check --whitespace=error` on the base. Applying both batches with `git am` reproduced the tested tree `0a16d4dfc89db2feb8953f7288fe64781acce52d`.
+- One existing test, `heapfeed::tests::writers_done_wakes_immediately_without_1ms_sleep`, took 11.46 ms against a 10 ms limit on the first run with all eight patches. It passed 25 isolated repetitions and the full rerun. The test and threshold are unchanged.
+- Seven of the 27 opt-in tests passed in separate processes. Six used D3D12 and one checked an empty release queue. The rest were left out.
 - Clippy passed its correctness gate. Warning titles and counts matched the baseline. The command below uses the project's FFI lint exception.
-- Four Python tests cover changing budgets, missing fields, terminal formatting and numeric-only output. Inputs were synthetic.
+- Six Python tests cover changing budgets, missing fields, terminal formatting, alias snapshots and numeric-only output. Inputs were synthetic.
 
 ```powershell
 cargo clippy --locked -p larp-gpu -p larp-hle -p larp-overlay --lib --tests -- -D clippy::correctness -A clippy::not_unsafe_ptr_arg_deref

@@ -1,0 +1,107 @@
+From de22f9afd3381a7baf64b58ff9e11be0c553e192 Mon Sep 17 00:00:00 2001
+From: LSKiller <222467431+LSKiller@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 11:24:43 +0100
+Subject: [PATCH 5/8] input: retry a failed native motor stop once
+
+Check the speeds encoded on the wire and wake the next output cycle after a failed stop. Share the retry with any trigger release and keep the latest speeds.
+
+diff --git a/crates/larp-hle/src/modules/gameinput/playstation.rs b/crates/larp-hle/src/modules/gameinput/playstation.rs
+index e46242a..5863bdf 100644
+--- a/crates/larp-hle/src/modules/gameinput/playstation.rs
++++ b/crates/larp-hle/src/modules/gameinput/playstation.rs
+@@ -449,6 +449,6 @@ pub(super) fn resolve_trigger_transition(sent: Triggers, wanted: Triggers) -> Tr
+ }
+ 
+-// A failed release needs one more report even if the title stays idle.
+-// Keep this per pad and per side. Only fresh transitions can arm a retry.
++// A failed trigger release or motor stop needs one more report even if
++// the title stays idle. Only fresh transitions can arm a retry.
+ #[cfg(any(windows, test))]
+ #[derive(Default)]
+@@ -456,4 +456,5 @@ struct ReleaseRetry {
+     left: bool,
+     right: bool,
++    motors: bool,
+ }
+ 
+@@ -461,5 +462,5 @@ struct ReleaseRetry {
+ impl ReleaseRetry {
+     fn pending(&self) -> bool {
+-        self.left || self.right
++        self.left || self.right || self.motors
+     }
+ 
+@@ -489,4 +490,11 @@ impl ReleaseRetry {
+         self.right = released(previous.right, fresh.right);
+     }
++
++    fn failed_motors(&mut self, previous: (u16, u16), wanted: (u16, u16)) {
++        // Only the high byte reaches the pad. Ask for a write, never replay
++        // old speeds: the title may start another effect before the retry.
++        let stopped = |old: u16, new: u16| old >> 8 != 0 && new >> 8 == 0;
++        self.motors = stopped(previous.0, wanted.0) || stopped(previous.1, wanted.1);
++    }
+ }
+ 
+@@ -1803,5 +1811,4 @@ mod host {
+                 let fresh = resolve_trigger_transition(sent_triggers, wanted_triggers);
+                 let outgoing_triggers = retry.prepare(fresh);
+-                sent = wanted;
+                 sent_lightbar = lightbar;
+                 let report = rumble_report_with_lightbar(
+@@ -1815,7 +1822,11 @@ mod host {
+                 );
+                 let ok = write(handle, wrote, &report);
+-                if !ok && kind == Sony::DualSense {
+-                    retry.failed(sent_triggers, fresh);
++                if !ok {
++                    retry.failed_motors(sent, wanted);
++                    if kind == Sony::DualSense {
++                        retry.failed(sent_triggers, fresh);
++                    }
+                 }
++                sent = wanted;
+                 sent_triggers = wanted_triggers;
+                 if !ok && !write_failed && !RELEASING.load(Ordering::Acquire) {
+@@ -2499,4 +2510,41 @@ mod tests {
+     }
+ 
++    #[test]
++    fn failed_motor_stop_retries_once_even_with_idle_triggers() {
++        for (running, stopped) in [
++            ((0x8000, 0x4000), (0, 0)),
++            ((0x0100, 0x4000), (0x00ff, 0x4000)),
++            ((0x8000, 0x0100), (0x8000, 0)),
++        ] {
++            let mut retry = ReleaseRetry::default();
++            let idle = Triggers::default();
++            retry.failed_motors(running, stopped);
++            retry.failed(idle, idle);
++            assert!(retry.needs_write(false));
++            assert_eq!(retry.prepare(idle), idle);
++            assert!(!retry.needs_write(false));
++            // A second failure at the same speeds must not keep writing.
++            retry.failed_motors(stopped, stopped);
++            assert!(!retry.needs_write(false));
++        }
++    }
++
++    #[test]
++    fn failed_motor_stop_and_trigger_release_share_one_retry() {
++        let mut retry = ReleaseRetry::default();
++        let active = Triggers { left: [0x21; 11], right: [0x26; 11] };
++        let idle = Triggers::default();
++        retry.failed_motors((0x8000, 0), (0, 0));
++        retry.failed(active, resolve_trigger_transition(active, idle));
++        // A new right trigger effect supersedes the pending right release.
++        let next = Triggers { right: [0x21; 11], ..idle };
++        let outgoing = retry.prepare(next);
++        assert_eq!(outgoing.left, effect_off());
++        assert_eq!(outgoing.right, next.right);
++        assert!(!retry.needs_write(false));
++        retry.failed_motors((0, 0), (0x4000, 0x8000));
++        assert!(!retry.needs_write(false));
++    }
++
+     #[test]
+     fn failed_release_retries_once_and_preserves_the_other_trigger() {

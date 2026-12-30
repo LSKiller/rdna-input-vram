@@ -1,0 +1,124 @@
+From c5f384770cf076fb80a63f4e365d1529edd64ac1 Mon Sep 17 00:00:00 2001
+From: LSKiller <222467431+LSKiller@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 11:24:43 +0100
+Subject: [PATCH 6/8] gpu: release one obsolete idle input pair before resizing
+
+Drop the sole-owner candidate before allocating the next depth and motion textures. Keep busy entries and the slot cap intact and leave a vacancy on failure.
+
+diff --git a/crates/larp-gpu/src/dlssfg.rs b/crates/larp-gpu/src/dlssfg.rs
+index 293e14b..48bef17 100644
+--- a/crates/larp-gpu/src/dlssfg.rs
++++ b/crates/larp-gpu/src/dlssfg.rs
+@@ -673,4 +673,22 @@ fn copy_slot<T>(pool: &[Arc<T>], fits: impl Fn(&T) -> bool) -> Option<CopySlot>
+ }
+ 
++/// Called with the pool locked. Release the selected idle pair before allocating
++/// its replacement so a resize need not fit both pairs at once. If allocation
++/// fails, the next dispatch can retry in the vacant slot.
++fn acquire_input_copy<T>(
++    pool: &mut Vec<Arc<T>>,
++    fits: impl Fn(&T) -> bool,
++    make: impl FnOnce() -> Option<T>,
++) -> Option<Arc<T>> {
++    match copy_slot(pool, fits)? {
++        CopySlot::Reuse(index) => return Some(pool[index].clone()),
++        CopySlot::Replace(index) => drop(pool.swap_remove(index)),
++        CopySlot::New => {}
++    }
++    let made = Arc::new(make()?);
++    pool.push(made.clone());
++    Some(made)
++}
++
+ /// Inputs by title list until submission, or `None` for a dispatch whose
+ /// inputs could not be copied.
+@@ -740,5 +758,5 @@ pub(crate) fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES)
+ 
+ /// Reuses idle copies of the same shape, or makes a pair in a free slot.
+-/// If all six are held by lists or presents, this frame skips generation.
++/// If all slots are held by lists or presents, this frame skips generation.
+ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<InputCopies>> {
+     let (depth_desc, depth_key) = describe(depth);
+@@ -753,26 +771,18 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
+     let made_for = [like(depth_desc), like(vectors_desc)];
+     let mut pool = held(&COPIES);
+-    let replace = match copy_slot(&pool, |copies| copies.made_for == made_for)? {
+-        CopySlot::Reuse(index) => return Some(pool[index].clone()),
+-        CopySlot::Replace(index) => Some(index),
+-        CopySlot::New => None,
+-    };
+-    let made = Arc::new(InputCopies {
+-        depth: texture(&made_for[0], INPUT_REST)?,
+-        vectors: texture(&made_for[1], INPUT_REST)?,
+-        made_for,
+-    });
+-    COPIES_MADE.fetch_add(1, Relaxed);
+-    tracing::debug!(
+-        depth = format_args!("{}x{} format {}", depth_key.0, depth_key.1, depth_key.2),
+-        motion_vectors = format_args!("{}x{} format {}", vectors_key.0, vectors_key.1, vectors_key.2),
+-        "frame generation: copies of the frame's depth and motion vectors made"
+-    );
+-    if let Some(index) = replace {
+-        pool[index] = made.clone();
+-    } else {
+-        pool.push(made.clone());
+-    }
+-    Some(made)
++    acquire_input_copy(&mut pool, |copies| copies.made_for == made_for, || {
++        let made = InputCopies {
++            depth: texture(&made_for[0], INPUT_REST)?,
++            vectors: texture(&made_for[1], INPUT_REST)?,
++            made_for,
++        };
++        COPIES_MADE.fetch_add(1, Relaxed);
++        tracing::debug!(
++            depth = format_args!("{}x{} format {}", depth_key.0, depth_key.1, depth_key.2),
++            motion_vectors = format_args!("{}x{} format {}", vectors_key.0, vectors_key.1, vectors_key.2),
++            "frame generation: copies of the frame's depth and motion vectors made"
++        );
++        Some(made)
++    })
+ }
+ 
+@@ -3174,4 +3184,5 @@ pub(crate) fn report(frames: f64) {
+ #[cfg(test)]
+ mod tests {
++    use super::acquire_input_copy;
+     use super::{Arc, COPY_SLOTS, CopySlot, Generator, auto_generator_of, camera_cut, copy_slot, most_for, shows};
+ 
+@@ -3230,3 +3241,35 @@ mod tests {
+         assert_eq!(copy_slot(&pool, |&key| key == 0), Some(CopySlot::Replace(last)));
+     }
++
++    #[test]
++    fn input_copy_resize_releases_idle_pair_before_failed_allocation_and_retry() {
++        let mut pool: Vec<_> = (0..COPY_SLOTS).map(Arc::new).collect();
++        let in_flight = pool[1..].to_vec();
++        let old = Arc::downgrade(&pool[0]);
++        let failed = acquire_input_copy(&mut pool, |_| false, || {
++            assert!(old.upgrade().is_none(), "old pair still held during allocation");
++            None
++        });
++        assert!(failed.is_none());
++        assert_eq!(pool.len(), COPY_SLOTS - 1);
++        assert!(in_flight.iter().all(|live| pool.iter().any(|slot| Arc::ptr_eq(slot, live))));
++
++        let new = acquire_input_copy(&mut pool, |_| false, || Some(COPY_SLOTS)).unwrap();
++        assert_eq!(pool.len(), COPY_SLOTS);
++        assert!(acquire_input_copy(&mut pool, |_| true, || panic!("all slots held")).is_none());
++        drop(new);
++        let reused = acquire_input_copy(&mut pool, |&key| key == COPY_SLOTS, || panic!("reuse"));
++        assert_eq!(reused.as_deref(), Some(&COPY_SLOTS));
++    }
++
++    #[test]
++    fn input_copy_resize_replaces_only_one_idle_pair() {
++        let mut pool = vec![Arc::new(1), Arc::new(2)];
++        let first = Arc::downgrade(&pool[0]);
++        let second = Arc::downgrade(&pool[1]);
++        let new = acquire_input_copy(&mut pool, |_| false, || Some(3)).unwrap();
++        assert_ne!(first.upgrade().is_some(), second.upgrade().is_some());
++        assert_eq!(pool.len(), 2);
++        assert!(pool.iter().any(|slot| Arc::ptr_eq(slot, &new)));
++    }
+ }

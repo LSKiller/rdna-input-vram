@@ -35,6 +35,28 @@ class LogTests(unittest.TestCase):
         row, = samples(["card memory summary name=private card_mb=0 budget_mb=20 pools=AliasPool 0"])
         self.assertEqual(row, {"card_mb": 0, "budget_mb": 20, "headroom_mb": 20, "AliasPool": 0})
 
+    def test_outside_bytes_can_return_to_zero_after_a_layout_change(self):
+        prefix = "card memory summary card_mb=5500 budget_mb=6400 alias_cached_mb=990 "
+        rows = list(samples([
+            prefix + "alias_layouts_made=1 alias_outside_mb=0 placed_evicted_held=2",
+            prefix + "alias_layouts_made=2 alias_outside_mb=256",
+            prefix + "alias_layouts_made=2 alias_outside_mb=0",
+        ]))
+        self.assertEqual(rows[1]["alias_cached_mb"], 990)
+        self.assertEqual(rows[1]["alias_layouts_made"], 2)
+        self.assertEqual(rows[0]["placed_evicted_held"], 2)
+        self.assertEqual(summary(rows)["peak_outside_mb"], 256)
+        self.assertEqual(summary(rows)["last_outside_mb"], 0)
+
+    def test_busy_or_older_sample_does_not_invent_zero(self):
+        rows = list(samples([
+            "card memory summary card_mb=4700 budget_mb=5000 alias_outside_mb=512",
+            "card memory summary card_mb=4600 budget_mb=5000 pools=AliasPool 1200",
+        ]))
+        self.assertEqual(summary(rows)["layout_samples"], 1)
+        self.assertEqual(summary(rows)["peak_outside_mb"], 512)
+        self.assertIsNone(summary(rows)["last_outside_mb"])
+
 
 if __name__ == "__main__":
     unittest.main()
