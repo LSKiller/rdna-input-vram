@@ -11,6 +11,7 @@ import sys
 # Explicit names avoid running every ignored test, including unbounded benchmarks.
 # Each adapter check must initialize the host and report the device selected.
 ADAPTER_CHECKS = (
+    "rt::ordered_scratch_stays_with_one_recording_through_growth",
     "host::wait_test_support::mixed_scratch_fits_one_first_chunk_and_resets_both_ends",
     "sparse::tests::consecutive_chunks_keep_heap_order_and_release_unused_tiles",
     "ownedslab::tests::idle_tail_preserves_the_list_buffer_until_completion",

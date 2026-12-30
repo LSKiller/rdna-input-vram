@@ -1,0 +1,90 @@
+diff --git a/crates/larp-gpu/src/allocators.rs b/crates/larp-gpu/src/allocators.rs
+index 7c230b45de4daa3fab7a7b8a172063b7ecfe81ed..72e607c293d9f6850f9a3f4509de69b7da20dd3d 100644
+--- a/crates/larp-gpu/src/allocators.rs
++++ b/crates/larp-gpu/src/allocators.rs
+@@ -280,2 +280,16 @@ fn reset_allocator(pooled: &Pooled) {
+
++// On unified memory the local segment includes the recording storage.
++// On discrete adapters check the shared segment, as upload prewarm does.
++// Keep the original policy for a segment that reports no budget.
++fn prewarm_room(uma: bool, cap: Option<u64>, memory: Option<[u64; 4]>) -> bool {
++    let Some([system, used, shared, borrowed]) = memory else {
++        return true;
++    };
++    if !uma {
++        return shared == 0 || borrowed < shared / 4 * 3;
++    }
++    let budget = system.min(cap.unwrap_or(system));
++    system == 0 || used < crate::cardmem::Figures { budget, system, used }.target()
++}
++
+ /// Pre-creates and touches command allocators on the startup prewarm thread so
+@@ -289,3 +303,16 @@ pub(crate) fn prewarm(device: &ID3D12Device) {
+     let mut made = 0usize;
+-    for (kind, target) in TARGETS {
++    let mut arch = D3D12_FEATURE_DATA_ARCHITECTURE1::default();
++    // SAFETY: a sized output struct for node zero of the recording device.
++    let known = unsafe {
++        device.CheckFeatureSupport(
++            D3D12_FEATURE_ARCHITECTURE1,
++            (&raw mut arch).cast(),
++            std::mem::size_of_val(&arch) as u32,
++        )
++    }
++    .is_ok();
++    let uma = arch.UMA.as_bool();
++    let host = if known { crate::host::host() } else { None };
++    let cap = if known && uma { crate::cardmem::launch_limit() } else { None };
++    'warm: for (kind, target) in TARGETS {
+         let Ok(list) = closed_list(kind, device) else {
+@@ -294,2 +321,7 @@ pub(crate) fn prewarm(device: &ID3D12Device) {
+         while POOL.free_len_of(kind) < target {
++            // Query only on the startup worker, without a pool lock. Demand
++            // allocations below are independent of this speculative limit.
++            if made.is_multiple_of(8) && !prewarm_room(uma, cap, host.and_then(|h| h.video_memory())) {
++                break 'warm;
++            }
+             // SAFETY: plain object creation.
+@@ -391,2 +423,26 @@ mod tests {
+
++    #[test]
++    fn prewarm_on_unified_memory_observes_the_local_target_and_launch_limit() {
++        use super::prewarm_room;
++        let mib = 1u64 << 20;
++        let memory = |used| Some([2048 * mib, used, 0, 0]);
++        assert!(prewarm_room(true, Some(512 * mib), memory(352 * mib - 1)));
++        assert!(!prewarm_room(true, Some(512 * mib), memory(352 * mib)));
++        assert!(!prewarm_room(true, Some(1), memory(0)));
++        assert!(prewarm_room(true, None, memory(1888 * mib - 1)));
++        assert!(!prewarm_room(true, Some(4096 * mib), memory(1888 * mib)));
++        assert!(prewarm_room(true, None, None));
++        assert!(prewarm_room(true, None, Some([0; 4])));
++    }
++
++    #[test]
++    fn prewarm_on_discrete_memory_checks_the_shared_segment() {
++        use super::prewarm_room;
++        assert!(prewarm_room(false, Some(1), Some([1024, 1024, 1024, 767])));
++        assert!(!prewarm_room(false, None, Some([1024, 0, 1024, 768])));
++        assert!(!prewarm_room(false, None, Some([0, 0, 1024, u64::MAX])));
++        assert!(prewarm_room(false, None, Some([0; 4])));
++        assert!(prewarm_room(false, None, None));
++    }
++
+     #[test]
+diff --git a/crates/larp-gpu/src/cardmem.rs b/crates/larp-gpu/src/cardmem.rs
+index d6358b651293de4eb2c87670a110c8c4ed09f885..37365f835eff06d5906111eefc766c656aa83da1 100644
+--- a/crates/larp-gpu/src/cardmem.rs
++++ b/crates/larp-gpu/src/cardmem.rs
+@@ -137,2 +137,11 @@ impl Figures {
+
++/// The optional launch budget for startup work that checks the driver's
++/// live counters without taking or refreshing the frame's memory snapshot.
++pub(crate) fn launch_limit() -> Option<u64> {
++    match ASKED.load(Relaxed) {
++        0 => None,
++        bytes => Some(bytes),
++    }
++}
++
+ /// The least margin between the budget and the target. (A sixteenth of the

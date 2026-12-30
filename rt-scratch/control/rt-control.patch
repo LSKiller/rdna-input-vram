@@ -1,0 +1,477 @@
+diff --git a/crates/larp-gpu/src/rt.rs b/crates/larp-gpu/src/rt.rs
+index d2136f4829cf42f8e0a2c4169f57f95de9821db6..514b7c71162b8f41cd96c2812d3172b2b8b8ea77 100644
+--- a/crates/larp-gpu/src/rt.rs
++++ b/crates/larp-gpu/src/rt.rs
+@@ -5508,2 +5508,6 @@ fn record_prepared_chunk_on(
+     let base = scratch.as_ref().map_or(0, |s| unsafe { s.GetGPUVirtualAddress() });
++    #[cfg(test)]
++    if base != 0 && std::env::var_os("RDNA_RT_SIZES").is_some() {
++        scratch_probe::SEEN.with_borrow_mut(|entries| entries.push((base, alloc_scratch)));
++    }
+     let mut layer_cursor = 0u64;
+@@ -8650 +8654,465 @@ mod triangles_shader_tests {
+ }
++
++#[cfg(test)]
++mod scratch_probe {
++    use super::*;
++    use crate::hostmem::{Place, Pool};
++    use std::time::{Duration, Instant};
++
++    thread_local! {
++        pub(super) static SEEN: std::cell::RefCell<Vec<(u64, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
++    }
++
++    fn upload<T: Copy>(values: &[T]) -> ID3D12Resource {
++        let bytes = std::mem::size_of_val(values);
++        let (r, p) = host().unwrap().upload_buffer(Pool::Diagnostics, bytes as u64).unwrap();
++        // SAFETY: fresh upload of exactly this many bytes, never rewritten.
++        unsafe { std::ptr::copy_nonoverlapping(values.as_ptr().cast::<u8>(), p, bytes) };
++        r
++    }
++
++    fn gpu(r: &ID3D12Resource) -> u64 {
++        // SAFETY: r is a live buffer.
++        unsafe { r.GetGPUVirtualAddress() }
++    }
++
++    fn sizes(
++        ready: &Ready,
++        inputs: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
++    ) -> D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO {
++        let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
++        // SAFETY: inputs and any geometry descriptions live through the call.
++        unsafe {
++            ready
++                .device
++                .GetRaytracingAccelerationStructurePrebuildInfo(inputs, &mut info)
++        };
++        assert!(info.ResultDataMaxSizeInBytes > 0 && info.ScratchDataSizeInBytes > 0);
++        info
++    }
++
++    fn structure(bytes: u64) -> ID3D12Resource {
++        buffer(
++            bytes,
++            D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
++            "test structure",
++        )
++        .unwrap()
++    }
++
++    // Distinct, exactly representable depths across both instances and primitives.
++    fn depth(i: usize, p: u32) -> f32 {
++        ((i as u32 % 16) + (p % 4) * 16) as f32 / 16.0
++    }
++
++    struct Bottom {
++        geometry: D3D12_RAYTRACING_GEOMETRY_DESC,
++        info: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO,
++        result: ID3D12Resource,
++        supplied: Option<ID3D12Resource>,
++    }
++
++    impl Bottom {
++        fn new(ready: &Ready, vertices: &ID3D12Resource, offset: u64, n: u32, title: bool) -> Self {
++            let geometry = D3D12_RAYTRACING_GEOMETRY_DESC {
++                Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
++                Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
++                Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
++                    Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
++                        VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
++                        VertexCount: 3 * n,
++                        VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
++                            StartAddress: gpu(vertices) + offset,
++                            StrideInBytes: 12,
++                        },
++                        ..Default::default()
++                    },
++                },
++            };
++            let info = sizes(ready, &host_inputs(false, 0, 1, &[geometry], 0));
++            let result = structure(info.ResultDataMaxSizeInBytes);
++            let supplied = title.then(|| {
++                buffer(
++                    info.ScratchDataSizeInBytes,
++                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++                    "supplied scratch",
++                )
++                .unwrap()
++            });
++            Self {
++                geometry,
++                info,
++                result,
++                supplied,
++            }
++        }
++
++        fn record(&self, ready: &'static Ready) -> PreparedRecord {
++            let dest = gpu(&self.result);
++            let info = self.info;
++            let job = Job {
++                dest,
++                top: false,
++                flags: 0,
++                count: 1,
++                geometries: vec![self.geometry],
++                decodes: vec![],
++                positions: vec![],
++                transforms: vec![],
++                instances: None,
++                array: None,
++                info,
++                block: None,
++                span: None,
++                scratch: self
++                    .supplied
++                    .as_ref()
++                    .map(|r| (gpu(r), info.ScratchDataSizeInBytes, r.clone())),
++                posts: vec![],
++                #[cfg(feature = "diagnostics")]
++                described: vec![],
++                #[cfg(feature = "diagnostics")]
++                sources: vec![],
++            };
++            let build = PreparedBuild {
++                recorded: Recorded::pending(),
++                prev_live_slot: None,
++                bump_bottoms_on_bind: false,
++                job_index: 0,
++                dest,
++                top: false,
++                build_gen: 1,
++                resource: self.result.clone(),
++                gpu: dest,
++                flags: 0,
++                updating: false,
++                instance_descs: 0,
++                span: None,
++                lease: None,
++                holds: None,
++                ranges: None,
++                slot: None,
++                scratch: self.supplied.as_ref().map(gpu),
++                scratch_resource: self.supplied.clone(),
++                scratch_size: info.ScratchDataSizeInBytes,
++                result_size: info.ResultDataMaxSizeInBytes,
++            };
++            PreparedRecord {
++                ready,
++                armed: true,
++                copies: vec![],
++                jobs: vec![job],
++                decoded_len: 0,
++                instances: vec![],
++                builds: vec![build],
++                writes: vec![],
++                tops: vec![],
++                post: None,
++                olds: vec![],
++            }
++        }
++    }
++
++    struct Scene {
++        list: HostList,
++        bottoms: Vec<Bottom>,
++        instances: ID3D12Resource,
++        top: ID3D12Resource,
++        scratch: ID3D12Resource,
++        rays: u32,
++        hits: ID3D12Resource,
++        mapped: *mut u8,
++    }
++
++    impl Scene {
++        fn new(
++            ready: &'static Ready,
++            vertices: &ID3D12Resource,
++            counts: &[u32],
++            supplied: usize,
++            compute: bool,
++        ) -> Self {
++            let host = host().unwrap();
++            let list = host.new_list_for(compute).unwrap();
++            let mut offset = 0u64;
++            let bottoms: Vec<_> = counts
++                .iter()
++                .enumerate()
++                .map(|(i, &n)| {
++                    let b = Bottom::new(ready, vertices, offset, n, supplied != 0 && (i + 1) % supplied == 0);
++                    offset += u64::from(n) * 36;
++                    b
++                })
++                .collect();
++            let data: Vec<[u32; 16]> = bottoms
++                .iter()
++                .enumerate()
++                .map(|(i, bottom)| {
++                    let mut row = [0u32; 16];
++                    for j in [0, 5, 10] {
++                        row[j] = 1.0f32.to_bits();
++                    }
++                    row[7] = (4096.0 * i as f32).to_bits();
++                    row[11] = (i as f32 + 1.0).to_bits();
++                    row[12] = (i as u32 + 17) | 0xff00_0000;
++                    let address = gpu(&bottom.result);
++                    row[14] = address as u32;
++                    row[15] = (address >> 32) as u32;
++                    row
++                })
++                .collect();
++            let instances = upload(&data);
++            let info = sizes(ready, &host_inputs(true, 0, counts.len() as u32, &[], gpu(&instances)));
++            let top = structure(info.ResultDataMaxSizeInBytes);
++            let scratch = buffer(
++                info.ScratchDataSizeInBytes,
++                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++                "top scratch",
++            )
++            .unwrap();
++            let rays = counts.iter().sum::<u32>() + counts.len() as u32;
++            let (hits, mapped) = host.shared_buffer(Pool::Diagnostics, u64::from(rays) * 16).unwrap();
++            Self {
++                list,
++                bottoms,
++                instances,
++                top,
++                scratch,
++                rays,
++                hits,
++                mapped,
++            }
++        }
++
++        fn record(
++            &self,
++            ready: &'static Ready,
++            batch: usize,
++            root: &ID3D12RootSignature,
++            pipeline: &ID3D12PipelineState,
++            counts: &ID3D12Resource,
++        ) -> Vec<(u64, u64)> {
++            let mut state = crate::draw::State::default();
++            let n = self.bottoms.len() as u32;
++            let l = &self.list;
++            let l4 = l.list.cast::<ID3D12GraphicsCommandList4>().unwrap();
++            // SAFETY: the previous recording, if any, has finished. No old result may satisfy the checks.
++            unsafe { std::ptr::write_bytes(self.mapped, 0, self.rays as usize * 16) };
++            for group in self.bottoms.chunks(batch.max(1)) {
++                let jobs = group.iter().map(|b| b.record(ready)).collect();
++                record_prepared_batch_on(l, &mut state, jobs, batch != 0);
++            }
++            let seen = SEEN.with_borrow_mut(std::mem::take);
++            let expected: Vec<u64> = self
++                .bottoms
++                .chunks(batch.max(1))
++                .filter_map(|group| {
++                    let sizes = group
++                        .iter()
++                        .filter(|b| b.supplied.is_none())
++                        .map(|b| b.info.ScratchDataSizeInBytes.next_multiple_of(256));
++                    let sum = sizes.clone().sum::<u64>();
++                    (sum > 0).then(|| sum.min(sizes.max().unwrap().max(MAX_LAYER_SCRATCH)))
++                })
++                .collect();
++            assert_eq!(seen.iter().map(|x| x.1).collect::<Vec<_>>(), expected);
++            for (addr, _) in &seen {
++                assert_ne!(*addr, 0);
++                assert!(
++                    self.bottoms
++                        .iter()
++                        .filter_map(|b| b.supplied.as_ref())
++                        .all(|r| gpu(r) != *addr)
++                );
++            }
++            // SAFETY: the production path has already recorded the final BLAS barriers.
++            // Instance descriptors, counts, structures, output and pipeline survive the fence.
++            unsafe {
++                l4.BuildRaytracingAccelerationStructure(
++                    &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
++                        DestAccelerationStructureData: gpu(&self.top),
++                        Inputs: host_inputs(true, 0, n, &[], gpu(&self.instances)),
++                        ScratchAccelerationStructureData: gpu(&self.scratch),
++                        ..Default::default()
++                    },
++                    None,
++                );
++                l4.ResourceBarrier(&[uav_barrier()]);
++                l4.SetComputeRootSignature(root);
++                l4.SetPipelineState(pipeline);
++                l4.SetComputeRootShaderResourceView(0, gpu(&self.top));
++                l4.SetComputeRootShaderResourceView(1, gpu(counts));
++                l4.SetComputeRootUnorderedAccessView(2, gpu(&self.hits));
++                l4.SetComputeRoot32BitConstant(3, n, 0);
++                l4.Dispatch(self.rays.div_ceil(32), 1, 1);
++                l4.ResourceBarrier(&[uav_barrier()]);
++            }
++            l.note_gpu_work();
++            l.close();
++            seen
++        }
++
++        fn verify(&self, counts: &[u32]) {
++            // SAFETY: mapped for the lifetime of hits, which the queue has finished writing.
++            let words = unsafe { std::slice::from_raw_parts(self.mapped.cast::<[u32; 4]>(), self.rays as usize) };
++            let mut at = 0;
++            for (i, &n) in counts.iter().enumerate() {
++                for p in 0..n {
++                    let distance = i as f32 + 1.0 + depth(i, p);
++                    assert_eq!(
++                        words[at],
++                        [0xc0ffee, i as u32 + 17, p, distance.to_bits()],
++                        "hit {i} {p}"
++                    );
++                    at += 1;
++                }
++                assert_eq!(words[at], [0xdeadcafe, 0, 0, 0], "miss {i}");
++                at += 1;
++            }
++            assert_eq!(at, words.len());
++        }
++    }
++
++    fn sample(phase: &str, wave: usize) -> u64 {
++        let account = crate::hostmem::now();
++        let card = account.total(Place::Card);
++        let rt = account.pools[Pool::RayTracing as usize][Place::Card as usize];
++        let [_, local, _, shared] = host().unwrap().video_memory().unwrap();
++        let [made, gone, _, heaps, _] = crate::heaps::counts();
++        eprintln!(
++            "rdna_rt phase={phase} wave={wave} rt={rt} card={card} local={local} shared={shared} made={made} gone={gone} heaps={heaps}"
++        );
++        rt
++    }
++
++    #[test]
++    #[ignore = "isolated DXR 1.1 recording and traversal comparison"]
++    fn trace_rehydrated() {
++        let number = |name| std::env::var(name).unwrap().parse::<usize>().unwrap();
++        let batch = number("RDNA_RT_BATCH");
++        let supplied = number("RDNA_RT_SUPPLIED");
++        let compute = number("RDNA_RT_COMPUTE") != 0;
++        let nlists = number("RDNA_RT_LISTS");
++        let pattern = std::env::var("RDNA_RT_SIZES").unwrap();
++        let counts: Vec<u32> = pattern.split(',').map(|x| x.parse().unwrap()).collect();
++        assert!((1..=4).contains(&nlists) && (1..=64).contains(&counts.len()) && batch <= 32);
++        assert!(counts.iter().all(|n| (1..=262144).contains(n)));
++        assert!(nlists * counts.iter().sum::<u32>() as usize <= 1_048_576);
++        assert_eq!(std::env::var("LARP_ALLOC_PREWARM").as_deref(), Ok("0"));
++        let host = host().unwrap();
++        let _ = crate::indirect::own_pipeline();
++        let _ = host.card_ready();
++        let ready = READY
++            .get_or_init(make_ready)
++            .as_ref()
++            .expect("requires hardware DXR 1.1");
++        let code = include_bytes!(env!("RDNA_TRACE_SHADER"));
++        // SAFETY: the compiled container includes the declared root and remains live.
++        let (root, pipeline, queue, fence): (
++            ID3D12RootSignature,
++            ID3D12PipelineState,
++            ID3D12CommandQueue,
++            ID3D12Fence,
++        ) = unsafe {
++            let root: ID3D12RootSignature = host.device.CreateRootSignature(0, code).unwrap();
++            let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
++                pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
++                CS: D3D12_SHADER_BYTECODE {
++                    pShaderBytecode: code.as_ptr().cast(),
++                    BytecodeLength: code.len(),
++                },
++                ..Default::default()
++            };
++            let pipeline = host.device.CreateComputePipelineState(&desc).unwrap();
++            drop(std::mem::ManuallyDrop::into_inner(desc.pRootSignature));
++            let queue = host
++                .device
++                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
++                    Type: if compute {
++                        D3D12_COMMAND_LIST_TYPE_COMPUTE
++                    } else {
++                        D3D12_COMMAND_LIST_TYPE_DIRECT
++                    },
++                    ..Default::default()
++                })
++                .unwrap();
++            let fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
++            (root, pipeline, queue, fence)
++        };
++        let mut points = Vec::new();
++        for (i, &n) in counts.iter().enumerate() {
++            for p in 0..n {
++                let x = 2.0 * (p % 256) as f32;
++                let y = 2.0 * (p / 256) as f32;
++                let z = depth(i, p);
++                points.extend([[x, y, z], [x + 1.0, y, z], [x, y + 1.0, z]]);
++            }
++        }
++        let vertices = upload(&points);
++        let sizes = upload(&counts);
++        let scenes: Vec<_> = (0..nlists)
++            .map(|_| Scene::new(ready, &vertices, &counts, supplied, compute))
++            .collect();
++        let commands: Vec<Option<ID3D12CommandList>> =
++            scenes.iter().map(|s| Some(s.list.list.cast().unwrap())).collect();
++        for wave in 1..=2 {
++            let initial = sample("before", wave);
++            let start = Instant::now();
++            let mut used = BTreeSet::new();
++            let mut requested = 0u64;
++            let mut allocated = 0u64;
++            let mut calls = 0;
++            let reuse = number("RDNA_RT_REUSE") == 1;
++            for scene in &scenes {
++                let mut last = None;
++                for (addr, size) in scene.record(ready, batch, &root, &pipeline, &sizes) {
++                    requested += size;
++                    calls += 1;
++                    if let Some((address, cap)) = last
++                        && cap >= size
++                        && reuse
++                    {
++                        assert_eq!(addr, address);
++                    } else {
++                        assert!(used.insert(addr), "cross-list or undersized reuse");
++                        last = Some((addr, size));
++                        allocated += size;
++                    }
++                }
++            }
++            let record_ns = start.elapsed().as_nanos();
++            let live = sample("live", wave);
++            assert!(live >= initial + allocated);
++            let start = Instant::now();
++            // SAFETY: lists, views and resources are held through the queue's completion fence.
++            unsafe {
++                queue.ExecuteCommandLists(&commands);
++                queue.Signal(&fence, wave as u64).unwrap();
++                let deadline = Instant::now() + Duration::from_secs(30);
++                while fence.GetCompletedValue() < wave as u64 {
++                    assert!(Instant::now() < deadline);
++                    std::thread::sleep(Duration::from_millis(1));
++                }
++                host.device.GetDeviceRemovedReason().unwrap();
++            }
++            let submit_ns = start.elapsed().as_nanos();
++            for scene in &scenes {
++                scene.verify(&counts);
++                if wave == 1 {
++                    scene.list.reset();
++                } else {
++                    scene.list.release();
++                }
++            }
++            let released = sample("done", wave);
++            assert_eq!(released, initial, "scratch survived reset or release");
++            let unique = used.len();
++            let rays = (counts.iter().sum::<u32>() as usize + counts.len()) * nlists;
++            eprintln!(
++                "rdna_trace wave={wave} calls={calls} unique={unique} requested={requested} allocated={allocated} rays={rays} record_ns={record_ns} submit_ns={submit_ns}"
++            );
++        }
++        crate::heaps::trim_idle_card_spare();
++        sample("trim", 2);
++    }
++}

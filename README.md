@@ -11,6 +11,21 @@ The four GTA Hub pull requests each target the same upstream revision. Reviewers
 
 The [individual follow-up patches 09–12](followup/README.md) remain available for testing each change on top of #65. Choose **either** those four patches **or** the single #66 patch. Applying both would duplicate the changes. All 1,250 enabled library tests passed with patches 01–12 together.
 
+## Reuse ray-tracing build scratch
+
+[Try patch 31 on GTA Hub](https://git.gtahub.st/LSKiller/vodka-rdna/src/branch/test/vram-rt-scratch) or [read the measurements and reproduce them](rt-scratch/README.md). Successive builds on one list can use a buffer that an existing GPU barrier has already ordered. Each list has a separate slot. Larger requests keep every older buffer alive until the recording finishes.
+
+On the RX 9070 XT, scratch for 16 matching builds went from 69 to 4.3125 MiB. The process avoided an extra 128 MiB heap in this workload. Seven strictly growing requests needed the same storage on both versions. Every triangle was traced after the builds. The results describe synthetic DXR workloads.
+
+| Helper setting | Contents | Enabled workspace tests passed | Opt-in tests excluded | Separate GPU checks passed |
+|---|---|---:|---:|---:|
+| `VramRtScratch` | 31 on upstream | 1,863 | 39 | 14 |
+| `WithRtScratch` | `WithChunks` plus 31 | 1,901 | 60 | 35 |
+
+[Experiment 30](prewarm/README.md) separately limits startup allocations under memory pressure. It reduced shared-memory use on the integrated Radeon under a low launch budget. At extremely low limits the first lists took longer to open. No preset applies it.
+
+Use [measure_vram.py](tools/measure_vram.py) to build the original and the selected patch in two new directories, check the selected adapter and write the paired measurements. Run `python -B -m unittest discover -s tools` from this guide's folder for the offline checks.
+
 ## Scratch storage and sparse tile mappings
 
 [Try the two commits on GTA Hub](https://git.gtahub.st/LSKiller/vodka-rdna/src/branch/test/vram-chunks) or use the [individual patches and measurement tools](chunks/README.md). Both patches apply independently to `5564fcd`. PRs #64–67 remain unchanged.

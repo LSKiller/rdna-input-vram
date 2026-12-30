@@ -1,0 +1,107 @@
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 8229efaeddf2981f75cc4a868df16340f2ddce0b..03850c8e821c0bd82ece30f47844185cd3e337a2 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -4509,2 +4509,5 @@ struct Deferred {
+     kept_ids: FastSet<usize>,
++    /// Layer-owned build scratch ordered by a UAV barrier on this recording.
++    /// All buffers, including any superseded by growth, also live in kept.
++    rt_scratch: Option<(u64, ID3D12Resource)>,
+     /// Host copies whose card buffer is the layer's that the list's commands
+@@ -4633,2 +4636,3 @@ impl Deferred {
+             kept_ids,
++            rt_scratch,
+             copies_held,
+@@ -4660,2 +4664,3 @@ impl Deferred {
+         kept_ids.reuse();
++        *rt_scratch = None;
+         copies_held.reuse();
+@@ -13164,2 +13169,19 @@ impl HostList {
+
++    /// Take a previous build's scratch only if it fits. A failed grow must
++    /// leave the smaller buffer available to subsequent builds.
++    pub(crate) fn take_rt_scratch(&self, bytes: u64) -> Option<(u64, ID3D12Resource)> {
++        let mut deferred = self.deferred();
++        if deferred.rt_scratch.as_ref()?.0 < bytes {
++            return None;
++        }
++        deferred.rt_scratch.take()
++    }
++
++    /// The caller has recorded the barrier ordering all builds using this
++    /// scratch. Keep each allocation through completion even after growth.
++    pub(crate) fn ordered_rt_scratch(&self, capacity: u64, scratch: ID3D12Resource) {
++        self.keep(&scratch);
++        self.deferred().rt_scratch = Some((capacity, scratch));
++    }
++
+     /// Notes that this list recorded a ray-tracing traversal read so cross-queue
+diff --git a/crates/larp-gpu/src/rt.rs b/crates/larp-gpu/src/rt.rs
+index d2136f4829cf42f8e0a2c4169f57f95de9821db6..7b83a7ee4c23899aa8dc542dcad32aba1c70afc6 100644
+--- a/crates/larp-gpu/src/rt.rs
++++ b/crates/larp-gpu/src/rt.rs
+@@ -5192,2 +5192,41 @@ fn split_coalesced_chunks(batch: Vec<PreparedRecord>) -> Vec<Vec<PreparedRecord>
+
++#[cfg(test)]
++#[test]
++#[ignore = "requires a D3D12 adapter in an isolated process"]
++fn ordered_scratch_stays_with_one_recording_through_growth() {
++    let host = host().unwrap();
++    let a = host.new_list().unwrap();
++    let b = host.new_list().unwrap();
++    let make = |bytes| buffer(bytes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "test scratch").unwrap();
++    let small = make(65536);
++    let large = make(131072);
++    // No dispatch is recorded in this lifetime test, so no outstanding
++    // writes need ordering. Exercise checkout, failed growth and replacement.
++    assert!(a.take_rt_scratch(1).is_none());
++    a.ordered_rt_scratch(65536, small.clone());
++    assert!(b.take_rt_scratch(1).is_none());
++    assert!(a.take_rt_scratch(65537).is_none());
++    let (cap, checked_out) = a.take_rt_scratch(256).unwrap();
++    assert_eq!(cap, 65536);
++    assert_eq!(checked_out.as_raw(), small.as_raw());
++    assert!(a.take_rt_scratch(1).is_none());
++    a.ordered_rt_scratch(cap, checked_out);
++    a.ordered_rt_scratch(131072, large.clone());
++    assert!(a.kept_for_test(&small) && a.kept_for_test(&large));
++    let (cap, checked_out) = a.take_rt_scratch(131072).unwrap();
++    assert_eq!(checked_out.as_raw(), large.as_raw());
++    a.ordered_rt_scratch(cap, checked_out);
++    a.close();
++    a.reset();
++    assert!(a.take_rt_scratch(1).is_none());
++    assert!(!a.kept_for_test(&small) && !a.kept_for_test(&large));
++    a.ordered_rt_scratch(65536, small.clone());
++    a.close();
++    a.release();
++    assert!(a.take_rt_scratch(1).is_none());
++    assert!(!a.kept_for_test(&small));
++    b.close();
++    b.release();
++}
++
+ fn pack_layer_scratch_offset(cursor: &mut u64, cap: u64, need: u64) -> u64 {
+@@ -5461,3 +5500,3 @@ fn record_prepared_chunk_on(
+     }
+-    // Allocate a single capped layer scratch buffer for all non-skipped rehydrated builds.
++    // Size this chunk as before, independently of any larger reusable buffer.
+     let mut total_layer_scratch = 0u64;
+@@ -5481,4 +5520,8 @@ fn record_prepared_chunk_on(
+     };
++    let mut capacity = alloc_scratch;
+     let scratch = if alloc_scratch == 0 {
+         None
++    } else if let Some((bytes, reused)) = l.take_rt_scratch(alloc_scratch) {
++        capacity = bytes;
++        Some(reused)
+     } else {
+@@ -5678,4 +5721,6 @@ fn record_prepared_chunk_on(
+     give_sizes(l, &chunk, &descs);
+-    if let Some(scratch) = &scratch {
+-        l.keep(scratch);
++    if let Some(scratch) = scratch {
++        // The final barrier above orders this chunk's scratch in both
++        // global and scoped modes. Never lend the title's own scratch.
++        l.ordered_rt_scratch(capacity, scratch);
+     }

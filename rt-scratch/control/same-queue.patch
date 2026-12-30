@@ -1,0 +1,106 @@
+diff --git a/crates/larp-gpu/src/rt.rs b/crates/larp-gpu/src/rt.rs
+index d22995fd22193c9bd9e6699c61c3ba23fcd193c1..28cd40cb014ea93c66155d7abd0f3e2379f6ed26 100644
+--- a/crates/larp-gpu/src/rt.rs
++++ b/crates/larp-gpu/src/rt.rs
+@@ -8951,2 +8951,3 @@ mod scratch_probe {
+             counts: &ID3D12Resource,
++            forget: bool,
+         ) -> Vec<(u64, u64)> {
+@@ -8963,2 +8964,7 @@ mod scratch_probe {
+                 record_prepared_batch_on(l, &mut state, jobs, batch != 0);
++                if forget {
++                    // Simulate A on the same device by removing only the reusable
++                    // slot. The existing per-recording holds retain every buffer.
++                    let _ = l.take_rt_scratch(1);
++                }
+             }
+@@ -9129,2 +9135,84 @@ mod scratch_probe {
+         let sizes = upload(&counts);
++        if let Ok(rounds) = std::env::var("RDNA_RT_ROUNDS") {
++            let rounds = rounds.parse::<usize>().unwrap();
++            assert!((4..=36).contains(&rounds) && rounds.is_multiple_of(2));
++            let original_first = number("RDNA_RT_REUSE") == 0;
++            let reuse = match std::env::var("RDNA_RT_MODE").as_deref().unwrap_or("AB") {
++                "AB" => [false, true],
++                "AA" => [false, false],
++                "BB" => [true, true],
++                _ => panic!("Expected AB, AA or BB"),
++            };
++            let order = if original_first { [0, 1] } else { [1, 0] };
++            let mut sets = [Vec::new(), Vec::new()];
++            let mut slots = [0usize, 0];
++            let mut used = BTreeSet::new();
++            for side in order {
++                for _ in 0..nlists {
++                    let scene = Scene::new(ready, &vertices, &counts, supplied, compute);
++                    let mut last = None;
++                    for (addr, size) in scene.record(ready, batch, &root, &pipeline, &sizes, !reuse[side]) {
++                        if let Some((address, cap)) = last
++                            && cap >= size
++                            && reuse[side]
++                        {
++                            assert_eq!(addr, address);
++                        } else {
++                            assert!(used.insert(addr));
++                            last = Some((addr, size));
++                            slots[side] += 1;
++                        }
++                    }
++                    sets[side].push(scene);
++                }
++            }
++            let commands = sets.each_ref().map(|scenes| {
++                scenes.iter().map(|s| Some(s.list.list.cast::<ID3D12CommandList>().unwrap())).collect::<Vec<_>>()
++            });
++            // SAFETY: all timestamps are written by this one queue.
++            let hz = unsafe { queue.GetTimestampFrequency().unwrap() };
++            assert!(hz > 0);
++            let rays = (counts.iter().sum::<u32>() as usize + counts.len()) * nlists;
++            for step in 0..rounds {
++                let first = step % 2;
++                let signal = (step + 1) as u64;
++                // SAFETY: the previous fence finished before the mapped results
++                // are cleared. Both recordings are closed and own independent
++                // result buffers, query heaps, readbacks and scratch.
++                unsafe {
++                    for side in &sets {
++                        for s in side {
++                            std::ptr::write_bytes(s.mapped, 0, s.rays as usize * 16);
++                        }
++                    }
++                    queue.ExecuteCommandLists(&commands[first]);
++                    queue.ExecuteCommandLists(&commands[1 - first]);
++                    queue.Signal(&fence, signal).unwrap();
++                    let deadline = Instant::now() + Duration::from_secs(30);
++                    while fence.GetCompletedValue() < signal {
++                        assert!(Instant::now() < deadline);
++                        std::thread::sleep(Duration::from_millis(1));
++                    }
++                    host.device.GetDeviceRemovedReason().unwrap();
++                }
++                let mut ticks = [[0u64; 2]; 2];
++                for (idx, side) in sets.iter().enumerate() {
++                    for scene in side {
++                        scene.verify(&counts);
++                        let [build, trace] = scene.intervals();
++                        ticks[idx][0] += build;
++                        ticks[idx][1] += trace;
++                    }
++                }
++                eprintln!(
++                    "rdna_pair step={step} first={first} hz={hz} rays={rays} a={} b={} build_a={} build_b={} trace_a={} trace_b={}",
++                    slots[0], slots[1], ticks[0][0], ticks[1][0], ticks[0][1], ticks[1][1]
++                );
++            }
++            drop(commands);
++            for scene in sets.into_iter().flatten() {
++                scene.list.release();
++            }
++            return;
++        }
+         let scenes: Vec<_> = (0..nlists)
+@@ -9144,3 +9232,3 @@ mod scratch_probe {
+                 let mut last = None;
+-                for (addr, size) in scene.record(ready, batch, &root, &pipeline, &sizes) {
++                for (addr, size) in scene.record(ready, batch, &root, &pipeline, &sizes, false) {
+                     requested += size;

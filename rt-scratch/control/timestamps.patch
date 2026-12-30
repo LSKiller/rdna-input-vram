@@ -1,0 +1,68 @@
+diff --git a/crates/larp-gpu/src/rt.rs b/crates/larp-gpu/src/rt.rs
+index 514b7c71162b8f41cd96c2812d3172b2b8b8ea77..93ca663e3e682388dd208291d3cbae37fc0a17ba 100644
+--- a/crates/larp-gpu/src/rt.rs
++++ b/crates/larp-gpu/src/rt.rs
+@@ -8822,2 +8822,4 @@ mod scratch_probe {
+         rays: u32,
++        stamps: ID3D12QueryHeap,
++        readback: ID3D12Resource,
+         hits: ID3D12Resource,
+@@ -8874,3 +8876,14 @@ mod scratch_probe {
+             let (hits, mapped) = host.shared_buffer(Pool::Diagnostics, u64::from(rays) * 16).unwrap();
++            let mut stamps = None;
++            // SAFETY: fresh per-list heap. The three timestamps are resolved before reuse.
++            unsafe {
++                host.device.CreateQueryHeap(
++                    &D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 3, NodeMask: 0 },
++                    &mut stamps,
++                ).unwrap();
++            }
++            let readback = host.read_back_buffer(Pool::Diagnostics, 24).unwrap();
+             Self {
++                stamps: stamps.unwrap(),
++                readback,
+                 list,
+@@ -8900,2 +8913,4 @@ mod scratch_probe {
+             unsafe { std::ptr::write_bytes(self.mapped, 0, self.rays as usize * 16) };
++            // SAFETY: the three slots and the readback are exclusive to this recording.
++            unsafe { l4.EndQuery(&self.stamps, D3D12_QUERY_TYPE_TIMESTAMP, 0) };
+             for group in self.bottoms.chunks(batch.max(1)) {
+@@ -8904,2 +8919,4 @@ mod scratch_probe {
+             }
++            // SAFETY: immediately after the final BLAS barrier and before TLAS construction.
++            unsafe { l4.EndQuery(&self.stamps, D3D12_QUERY_TYPE_TIMESTAMP, 1) };
+             let seen = SEEN.with_borrow_mut(std::mem::take);
+@@ -8948,2 +8965,4 @@ mod scratch_probe {
+                 l4.ResourceBarrier(&[uav_barrier()]);
++                l4.EndQuery(&self.stamps, D3D12_QUERY_TYPE_TIMESTAMP, 2);
++                l4.ResolveQueryData(&self.stamps, D3D12_QUERY_TYPE_TIMESTAMP, 0, 3, &self.readback, 0);
+             }
+@@ -8954,2 +8973,15 @@ mod scratch_probe {
+
++        fn intervals(&self) -> [u64; 2] {
++            let mut mapped = std::ptr::null_mut();
++            // SAFETY: read exactly three resolved timestamps after the queue fence.
++            let [a, b, c] = unsafe {
++                self.readback.Map(0, None, Some(&mut mapped)).unwrap();
++                let times = mapped.cast::<[u64; 3]>().read_unaligned();
++                self.readback.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
++                times
++            };
++            assert!(a <= b && b <= c && c > a);
++            [b - a, c - b]
++        }
++
+         fn verify(&self, counts: &[u32]) {
+@@ -9098,2 +9130,12 @@ mod scratch_probe {
+             let submit_ns = start.elapsed().as_nanos();
++            // SAFETY: frequency is queried on the same live queue that wrote the timestamps.
++            let hz = unsafe { queue.GetTimestampFrequency().unwrap() };
++            assert!(hz > 0);
++            let mut ticks = [0u64; 2];
++            for scene in &scenes {
++                let [build, trace] = scene.intervals();
++                ticks[0] += build;
++                ticks[1] += trace;
++            }
++            eprintln!("rdna_timer wave={wave} hz={hz} build={} trace={}", ticks[0], ticks[1]);
+             for scene in &scenes {

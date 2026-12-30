@@ -1,0 +1,143 @@
+diff --git a/crates/larp-gpu/src/allocators.rs b/crates/larp-gpu/src/allocators.rs
+index 7c230b45de4daa3fab7a7b8a172063b7ecfe81ed..9ad2b8355dcf9afd95686466621b413ee2fbdfed 100644
+--- a/crates/larp-gpu/src/allocators.rs
++++ b/crates/larp-gpu/src/allocators.rs
+@@ -727 +727,114 @@ pub(crate) fn log(frames: f64) {
+ }
++
++#[cfg(test)]
++static STARTUP_OBSERVED: AtomicBool = AtomicBool::new(false);
++
++#[cfg(test)]
++pub(crate) fn observe_startup(host: &crate::host::Host, tag: &str, elapsed: u128) {
++    let [budget, local, shared_budget, shared] = host.video_memory().unwrap();
++    let [direct, copy, compute, bulk] = std::array::from_fn(|i| POOL.lock().free[i].len());
++    eprintln!(
++        "rdna_alloc phase={tag} local={local} shared={shared} budget={budget} sys={shared_budget} direct={direct} copy={copy} compute={compute} bulk={bulk} ns={elapsed}"
++    );
++    if tag == "after" {
++        STARTUP_OBSERVED.store(true, Release);
++    }
++}
++
++#[cfg(test)]
++#[test]
++#[ignore = "isolated D3D12 startup allocation comparison"]
++fn measure_warm_allocators() {
++    let mode = std::env::var("RDNA_WARM_MODE").unwrap();
++    assert!(matches!(mode.as_str(), "manual" | "worker"));
++    let manual = mode == "manual";
++    let number = |name| std::env::var(name).unwrap().parse::<usize>().unwrap();
++    let n = number("RDNA_HOLD");
++    let extra = number("RDNA_EXTRA");
++    let cap = number("RDNA_BUDGET_MB");
++    assert!(n <= 256 && extra <= 260 && n + extra <= 300 && cap <= 16384);
++    crate::cardmem::ask((cap > 0).then_some((cap as u64) << 20));
++    let host = crate::host::host().unwrap();
++    let mut lists = Vec::new();
++    if manual {
++        let _ = crate::indirect::own_pipeline();
++        let _ = host.card_ready();
++        let started = Instant::now();
++        for _ in 0..n {
++            lists.push(host.new_list().unwrap());
++        }
++        observe_startup(host, "before", started.elapsed().as_nanos());
++        let started = Instant::now();
++        prewarm(&host.device);
++        observe_startup(host, "after", started.elapsed().as_nanos());
++    } else {
++        assert_eq!(n, 0);
++        let deadline = Instant::now() + Duration::from_secs(12);
++        while !STARTUP_OBSERVED.load(Acquire) {
++            assert!(Instant::now() < deadline, "startup worker timed out");
++            std::thread::sleep(Duration::from_millis(1));
++        }
++    }
++    let started = Instant::now();
++    for _ in 0..extra {
++        lists.push(host.new_list().unwrap());
++    }
++    observe_startup(host, "load", started.elapsed().as_nanos());
++    for list in &lists {
++        list.close();
++    }
++    // SAFETY: a private direct queue for this test on the recording device.
++    let queue: ID3D12CommandQueue = unsafe {
++        host.device
++            .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
++                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
++                ..Default::default()
++            })
++            .unwrap()
++    };
++    use windows::core::Interface;
++    let commands: Vec<Option<ID3D12CommandList>> = lists
++        .iter()
++        .map(|list| Some(list.list.cast().unwrap()))
++        .collect();
++    if !commands.is_empty() {
++        // SAFETY: all lists are closed, own distinct recording leases, and
++        // live with their allocators through the queue's completion fence.
++        unsafe {
++            let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
++            queue.ExecuteCommandLists(&commands);
++            queue.Signal(&fence, 1).unwrap();
++            let deadline = Instant::now() + Duration::from_secs(8);
++            while fence.GetCompletedValue() < 1 {
++                assert!(Instant::now() < deadline);
++                std::thread::sleep(Duration::from_millis(1));
++            }
++            host.device.GetDeviceRemovedReason().unwrap();
++        }
++    }
++    drop(commands);
++    for list in &lists {
++        list.release();
++    }
++    TAKEN.with_borrow_mut(|taken| taken.let_go());
++    let deadline = Instant::now() + Duration::from_secs(10);
++    loop {
++        {
++            let state = POOL.lock();
++            if state.pending.iter().all(VecDeque::is_empty)
++                && state.in_flight.iter().all(|n| *n == 0)
++            {
++                break;
++            }
++        }
++        assert!(Instant::now() < deadline);
++        std::thread::sleep(Duration::from_millis(1));
++    }
++    observe_startup(host, "done", 0);
++    for kind in [DIRECT, COMPUTE, COPY, BULK_DIRECT] {
++        let (lease, list) = create(kind, &host.device).unwrap();
++        // SAFETY: list was just opened and has not been closed yet.
++        unsafe { list.Close() }.unwrap();
++        lease.closed();
++    }
++}
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 8229efaeddf2981f75cc4a868df16340f2ddce0b..992412ded6912dd266d3e0150c1805b3a562dd53 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -2227,2 +2227,6 @@ pub(crate) fn host() -> Option<&'static Host> {
+     PREWARM.call_once(|| {
++        #[cfg(test)]
++        if std::env::var("RDNA_WARM_MODE").as_deref() == Ok("manual") {
++            return;
++        }
+         let _ = std::thread::Builder::new()
+@@ -2232,3 +2236,12 @@ pub(crate) fn host() -> Option<&'static Host> {
+                 let _ = h.card_ready();
++                #[cfg(test)]
++                let measured = (std::env::var("RDNA_WARM_MODE").as_deref() == Ok("worker")).then(|| {
++                    crate::allocators::observe_startup(h, "before", 0);
++                    std::time::Instant::now()
++                });
+                 crate::allocators::prewarm(&h.device);
++                #[cfg(test)]
++                if let Some(started) = measured {
++                    crate::allocators::observe_startup(h, "after", started.elapsed().as_nanos());
++                }
+             });
