@@ -69,4 +69,13 @@ Use separate unmodified worktrees for these test-only diffs. Neither control pat
 
 The split-series replay above passed 917 GPU tests, 49 overlay tests and all four isolated checks in a fresh build. With 13–16 applied to the merged #65 and #66 reviews, tree `99b42ef4d9efa1efe3f193aa2252086762b90bd7` passed 917 GPU and 49 overlay tests plus 15 isolated opt-in tests. With #64 included, tree `474d1ec5c5c1e163a7fee96316fd1c0f77cff313` passed another 288 HLE tests, for 1,254 enabled tests plus those 15 isolated checks.
 
+A fresh `cargo test --locked --no-fail-fast --workspace --lib` run on that last tree passed all 1,816 enabled tests in 14 libraries. The 46 opt-in tests are outside that count. Of 23 non-benchmark GPU opt-ins, 20 passed with default settings. Two older tests also passed when run individually with the assumptions they expect.
+
+| Isolated test | Process setting |
+|---|---|
+| `host::wait_test_support::sparse_unmap_waits_for_pending_copies` | `LARP_TILES_AFTER_COPIES=0` |
+| `list::wait_tests::wait32_mask_on_guest_queues` | `LARP_DEFER_LISTS=0` |
+
+Those settings are for test processes only. Both default-setting failures also reproduced on unmodified upstream. The remaining detile test could not initialize the Direct3D debug layer on either build (0x887A002D). A separate diagnostic run compared all eight GPU readbacks byte for byte with the CPU output successfully. Debug-layer validation is still outstanding.
+
 For a gameplay comparison, use the same scene, resolution sequence, settings and budget on both builds. Include a steady interval after each change. Record frame times and shared memory as well as local usage. See [testing notes](../TESTING.md). The checks above do not establish an in-game VRAM or frame-rate improvement.

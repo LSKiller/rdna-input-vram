@@ -40,20 +40,38 @@ cargo test --locked -p larp-gpu --lib poolheap::alias_policy_tests::alias_heap_s
 
 ## Compare logs without sharing raw data
 
-Use one UTF-8 session log per run with `card memory summary` records. The GPU code attempts a summary every 900 frames when the necessary samples are available. Intervals vary with frame rate. The optional `LARP_MEM_LOG=1` setting adds a separate, more frequent host memory breakdown for manual review.
+Use one UTF-8 session log per run with `card memory summary` records. The GPU code attempts a summary every 900 frames when the necessary samples are available. Intervals vary with frame rate. For a more frequent breakdown, set `$env:LARP_MEM_LOG = '1'` in the PowerShell session that launches the game. With this setting the host emits a separate line about every ten seconds and when it first detects that local usage has crossed the DXGI budget. Leave the logging option and all game settings the same in both runs.
 
 Run these commands from this review repository with Python 3.10 or later. No third-party packages are needed.
 
 ```powershell
 python tools/vram.py before.log after.log
 python tools/vram.py --series before.log after.log > samples.csv
+python tools/vram.py --host before.log after.log
+python tools/vram.py --host --series before.log after.log > host-samples.csv
 python -m unittest discover -s tools -v
 ```
 
-Run numbers follow the input order. Columns ending in `_mb` and the named pools are in MiB, matching the source's byte shift. Headroom is the effective budget minus usage from the same observation. A negative value means usage exceeded that budget. An empty field means the counter was absent. The peak is the highest sampled value. The script skips records without both card usage and budget and reports an error for a log with no usable records.
+Run numbers follow the input order. Columns ending in `_mb` and the named pools are in MiB, matching the source's byte shift. Headroom is the effective budget minus usage from the same observation. A negative value means usage exceeded that budget. An empty field means the counter was absent. The peak is the highest sampled value. In the default mode the script skips records without both card usage and budget. It reports an error for a log with no usable records. Both modes process one line at a time and emit only fixed headers, run numbers and numeric values. Run them separately because their sampling times differ.
 
 Patch 08 adds three optional fields to each summary. `alias_layouts_made` counts completed layouts since startup, `alias_cached_mb` covers the layouts still cached and `alias_outside_mb` covers tagged heap bytes outside that cache. If outside bytes spike then fall, check how long retirement takes. If they keep increasing after repeated identical cycles, investigate which placed resources or queued work still hold those heaps. A rise in cached bytes with a stable outside value points to a different question about layout size or count.
 
 The script preserves missing samples as blanks. `layout_samples` counts valid outside measurements. The `placed_evicted_held` column is another queue's object count and must not be added to byte values. The pool list and layout sample are taken separately. Rounding and a concurrent release can produce small discrepancies.
+
+### Reading host samples
+
+`--host` reads the host device report. Add `--series` for the individual observations. The script keeps a row when the layer has counters but Windows explicitly reports no figures. Check `dxgi_samples` and `target_samples` before comparing peaks or counts. A blank pool may mean it had no allocations when the log was written. An explicit 0 can also be a nonzero allocation below 1 MiB.
+
+| Fields | Interpretation |
+|---|---|
+| `dxgi_local_mb`, `dxgi_budget_mb`, `dxgi_headroom_mb` | Local use and budget from the same DXGI observation. Negative headroom indicates an overrun. |
+| `shared_mb`, `shared_budget_mb` | Windows accounting for memory shared with the GPU. Use these alongside local usage to check for a shift to system memory. |
+| `layer_card_mb`, `layer_pc_mb` | The layer's own accounting on each side. These totals overlap the corresponding system figures. |
+| `unpooled_mb` | Signed residual from the log. It can reflect driver allocations or a timing difference between counters. |
+| `effective_budget_mb`, `launch_limited` | The budget used by the layer. The flag is 1 when the launch limit reduced it. |
+| `target_mb`, `target_headroom_mb`, `over_target` | The policy's own target and signed distance. Its sample can be older than DXGI's. The flag preserves overruns smaller than 1 MiB. |
+| `FrameGen`, `Sharpen`, `RayTracing`, `Streamed`, `Copies` | Local pools. A `pc_` prefix identifies the corresponding PC allocation, for example `pc_Copies`. |
+
+For a resize test, start with a steady interval at 1080p, switch to 720p, then return to 1080p. Hold each setting for at least 30 seconds. Repeat the same sequence on the other build. Compare the last few samples of each interval. Watch for repeated allocation spikes or frame-time regressions on the return to 1080p. The logs can miss short spikes and pool totals can differ from the sum of individually rounded values.
 
 For feedback, include the base revision, patch numbers, configuration, actions, expected and actual behavior, the CSV rows and any frame-time regressions. Keep full logs local and review any additional excerpts for private information.
