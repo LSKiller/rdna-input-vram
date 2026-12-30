@@ -60,7 +60,7 @@ A local merge check covered every subset of the four PR heads and the three inde
 
 ### Separate test for a nearly full copy heap
 
-[Patch 27](ownedtail/README.md) lets an idle 16 MiB heap go after eleven over-budget checks on a small memory budget. It is an optional patch outside the PRs and `test/vram-next`. The next request can become slower. The [window test](ownedtail/windows.csv) compares four 64 KiB copies with one 256 KiB copy through the application's allocation path.
+[Patch 27](ownedtail/README.md) lets an idle 16 MiB heap go after eleven over-budget checks on a small memory budget. It is an optional patch outside the PRs and `test/vram-next`. The next request can become slower. In the [recovery test on PR 67](ownedtail/recovery.csv), a new 16 MiB heap could outlive a burst that would have released the old one. The [window test](ownedtail/windows.csv) compares four 64 KiB copies with one 256 KiB copy through the application's allocation path.
 
 The patch alone passed 1,864 workspace tests and 14 isolated GPU checks. On top of `WithNext` it passed 1,900 and 33. Across the four PRs and four experiments, all 1,024 ways of adding one missing change to a subset converged on one source tree per resulting set. The offline checks also validate the 960 paired heap trials, 256 paired window trials and 96 additional timed submissions.
 

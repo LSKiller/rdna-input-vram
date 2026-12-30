@@ -167,6 +167,50 @@ class PublishedMeasurements(unittest.TestCase):
                 self.assertGreaterEqual(int(row[f"{side}_live_bytes"]), int(row[f"{side}_final_bytes"]))
                 self.assertGreater(int(row[f"{side}_refill_ns"]), 0)
 
+    def test_idle_heap_after_recovery_on_pr67(self):
+        unit = 65536
+        shapes = ((1,), (1,), (1, 1, 1, 1), (2, 2), (4,), (5,), (1,) * 5, (1,) * 16,
+                  (1, 16), (1, 4), (1, 3, 16), (16,) * 8)
+        with (ROOT / "ownedtail/recovery.csv").open(encoding="utf-8", newline="") as source:
+            rows = list(csv.DictReader(source))
+        columns = ("device", "packing", "order", "repeat", "case", "source")
+        expected = product(("card", "uma"), "01", ("AB", "BA"), "01", map(str, range(len(shapes))), "AB")
+        self.assertEqual(Counter(tuple(r[k] for k in columns) for r in rows), Counter(expected))
+        for row in rows:
+            packed = row["packing"] == "1"
+            original = row["source"] == "A"
+            gap = 4 if packed else 1
+            shape = shapes[int(row["case"])]
+            total = sum(shape)
+            self.assertEqual(int(row["gap"]), gap * unit)
+            self.assertEqual(int(row["requested"]), total * unit)
+            self.assertEqual(int(row["idle"]), 16 * MIB if original else 0)
+            used = 0
+            fallback = ()
+            if original and shape[0] <= gap < total:
+                for index, n in enumerate(shape):
+                    if used + n > gap:
+                        fallback = shape[index:]
+                        break
+                    used += n
+            self.assertEqual(int(row["slab"]), (used if fallback else total) * unit)
+            self.assertEqual(int(row["packed"]), sum(n <= 3 for n in fallback) if packed else 0)
+            keeps_large = not (original and (total == gap or fallback))
+            large = 16 * MIB if keeps_large else 0
+            tail = int(row["end"]) - large
+            self.assertIn(tail, (0, 4 * unit, 8 * unit) if packed else (0,))
+            self.assertGreaterEqual(int(row["live"]), int(row["end"]))
+            self.assertGreaterEqual(int(row["batch_ns"]), int(row["first_ns"]))
+            self.assertGreater(int(row["first_ns"]), 0)
+            self.assertGreaterEqual(int(row["drop_ns"]), 0)
+            self.assertGreaterEqual(int(row["release_ns"]), 0)
+        pairs = {}
+        for row in rows:
+            case = tuple(row[name] for name in columns[:-1])
+            pairs.setdefault(case, {})[row["source"]] = int(row["end"])
+        differences = Counter(pair["B"] - pair["A"] for pair in pairs.values())
+        self.assertEqual(differences, {16 * MIB: 76, 16 * MIB - 4 * unit: 52, 0: 44, -4 * unit: 20})
+
     def test_guide_reclamation(self):
         sizes = {"1920": (1080, 2.5, 4.5, 54.8125), "2560": (1440, 3.75, 7.5, 97.5),
                  "3840": (2160, 8.4375, 15.9375, 215.625)}

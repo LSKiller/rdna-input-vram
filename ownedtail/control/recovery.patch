@@ -1,0 +1,139 @@
+diff --git a/crates/larp-gpu/src/ownedslab.rs b/crates/larp-gpu/src/ownedslab.rs
+--- a/crates/larp-gpu/src/ownedslab.rs
++++ b/crates/larp-gpu/src/ownedslab.rs
+@@ -271,4 +271,121 @@
+         assert_eq!(fit(ALIGN, 3 * ALIGN), Some((ALIGN, 4 * ALIGN)));
+         assert_eq!(fit(ALIGN + 1, ALIGN), Some((2 * ALIGN, 3 * ALIGN)));
++    }
++
++    #[test]
++    #[ignore = "isolated D3D12 diagnostic for bursts after budget recovery"]
++    fn measure_review_restart() {
++        use crate::hostmem::{Place, Pool, now};
++        use crate::shadow::Shadow;
++        use std::time::{Duration, Instant};
++
++        let mode = std::env::var("RDNA_RESTART").unwrap();
++        assert!(matches!(mode.as_str(), "original" | "idle"));
++        let pool = || now().pools[Pool::Copies as usize][Place::Card as usize];
++        let cap = |high: bool| {
++            crate::cardmem::ask(Some(if high { 1 << 20 } else { 4 << 30 }));
++            std::thread::sleep(Duration::from_millis(80));
++            let f = crate::cardmem::figures().unwrap();
++            assert_eq!(f.used > f.budget, high);
++            assert!(high || f.used < f.target());
++        };
++        crate::cardmem::ask(Some(4 << 30));
++        let host = crate::host::host().unwrap();
++        assert!(crate::cardmem::tight_budget());
++        assert!(!crate::renderopt::release_held());
++        let pack = crate::cardmem::pack_copies();
++        if pack {
++            for _ in 0..4 {
++                drop(crate::copyheaps::buffer(ALIGN, |heap, offset| {
++                    host.owned_title_buffer(ALIGN, Some((heap, offset)))
++                }).unwrap());
++            }
++        }
++        let [placed, _, refused] = crate::copyheaps::counts();
++        assert_eq!(placed > 0, pack);
++        assert_eq!(refused, 0);
++        let room = if pack { 4 * ALIGN } else { ALIGN };
++        let cases: [&[u64]; 12] = [
++            &[4096],
++            &[ALIGN],
++            &[ALIGN; 4],
++            &[2 * ALIGN; 2],
++            &[4 * ALIGN],
++            &[5 * ALIGN],
++            &[ALIGN; 5],
++            &[ALIGN; 16],
++            &[ALIGN, LARGEST],
++            &[ALIGN, 4 * ALIGN],
++            &[ALIGN, 3 * ALIGN, LARGEST],
++            &[LARGEST; 8],
++        ];
++        for pass in 0..2 {
++            for (id, lens) in cases.iter().copied().enumerate() {
++                cap(false);
++                let base = pool();
++                for i in 0..16 {
++                    let len = if i == 15 { LARGEST - room } else { LARGEST };
++                    drop(Shadow::test_window(i * LARGEST, len));
++                }
++                assert_eq!(COUNTS.live.load(Relaxed), 0);
++                assert_eq!(SLABS.lock().unwrap().now.as_ref().unwrap().next, HEAP - room);
++                assert_eq!(pool(), base + HEAP);
++                cap(true);
++                for _ in 0..10 {
++                    crate::heaps::trim_idle_card_spare();
++                }
++                let tick = Instant::now();
++                crate::heaps::trim_idle_card_spare();
++                let trim_ns = tick.elapsed().as_nanos();
++                let idle = pool() - base;
++                assert_eq!(idle, if mode == "original" { HEAP } else { 0 });
++                cap(false);
++                let [before, _, refused] = crate::copyheaps::counts();
++                let mut live = Vec::with_capacity(lens.len());
++                let at = Instant::now();
++                live.push(Shadow::test_window(16 * LARGEST, lens[0]));
++                let first_ns = at.elapsed().as_nanos();
++                for (i, &len) in lens.iter().enumerate().skip(1) {
++                    live.push(Shadow::test_window((16 + i as u64) * LARGEST, len));
++                }
++                let total_ns = at.elapsed().as_nanos();
++                let [after, _, errors] = crate::copyheaps::counts();
++                assert_eq!(refused, errors);
++                let packed = after - before;
++                let slab = COUNTS.live.load(Relaxed);
++                let bytes: u64 = lens.iter().map(|n| n.next_multiple_of(ALIGN)).sum();
++                if mode == "idle" || bytes <= room || lens[0] > room {
++                    assert_eq!(slab, bytes);
++                }
++                let held = pool();
++                let drop_at = Instant::now();
++                drop(live);
++                let drop_ns = drop_at.elapsed().as_nanos();
++                let end = pool();
++                assert_eq!(COUNTS.live.load(Relaxed), 0);
++                assert!(end <= held);
++                if mode != "original" {
++                    assert_eq!(end - base, HEAP);
++                } else if bytes == room || (lens[0] <= room && bytes > room) {
++                    // PR 67 hands an exact fit to its last buffer. A batch
++                    // crossing the gap keeps its first placements alive
++                    // until drop, so tight slack blocks a second big heap.
++                    assert_eq!(COUNTS.kept.load(Relaxed), 0);
++                    assert!(end < HEAP);
++                } else {
++                    assert_eq!(COUNTS.kept.load(Relaxed), HEAP);
++                    assert!(end >= HEAP);
++                }
++                eprintln!(
++                    "rdna_review_restart {pass},{id},{room},{idle},{bytes},{slab},{packed},{base},{held},{end},{trim_ns},{first_ns},{total_ns},{drop_ns}"
++                );
++                let old = SLABS.lock().unwrap().now.take();
++                drop(old);
++                assert_eq!(COUNTS.kept.load(Relaxed), 0);
++            }
++        }
++        crate::cardmem::ask(None);
++        // SAFETY: this test still holds the device used above.
++        unsafe { host.device.GetDeviceRemovedReason() }.unwrap();
+     }
+
+diff --git a/crates/larp-gpu/src/shadow.rs b/crates/larp-gpu/src/shadow.rs
+--- a/crates/larp-gpu/src/shadow.rs
++++ b/crates/larp-gpu/src/shadow.rs
+@@ -2611,4 +2611,10 @@
+     }
+
++    // Only the allocation path. No mapping, title access or game data is needed.
++    #[cfg(test)]
++    pub(crate) fn test_window(start: u64, len: u64) -> Self {
++        Self::owned_copy(start, len, true).unwrap()
++    }
++
+     fn new(buffer: ID3D12Resource, data: *mut u8, gpu: u64, start: u64, len: u64) -> Shadow {
+         let pages = (start + len).div_ceil(PAGE as u64) - start / PAGE as u64;
