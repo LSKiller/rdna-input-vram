@@ -1,0 +1,271 @@
+From 17c8657e4e0394162dcc6c6372f91fc936b5817f Mon Sep 17 00:00:00 2001
+From: LSKiller <222467431+LSKiller@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 12:49:54 +0100
+Subject: [PATCH 17] Release idle Frame Warp output after switch-off
+
+Keep the output on the direct or Streamline list even when the warp failed after recording barriers. Count the allocation in the FrameGen pool, trim it on the maintenance sweep without waiting, and skip disabled NGX evaluations. Test both outcomes on a gated D3D12 queue without loading NGX.
+---
+ crates/larp-gpu/src/dlssfg.rs    |   8 ++-
+ crates/larp-gpu/src/framewarp.rs | 114 +++++++++++++++++++++++++++++--
+ crates/larp-gpu/src/host.rs      |   9 ++-
+ crates/larp-gpu/src/hostmem.rs   |   2 +-
+ 4 files changed, 119 insertions(+), 14 deletions(-)
+
+diff --git a/crates/larp-gpu/src/dlssfg.rs b/crates/larp-gpu/src/dlssfg.rs
+index 293e14b..fde0956 100644
+--- a/crates/larp-gpu/src/dlssfg.rs
++++ b/crates/larp-gpu/src/dlssfg.rs
+@@ -2581,6 +2581,7 @@ fn streamline_frame(
+     let stretch = size != window;
+     let mut tagged = false;
+     let mut warped_for_present: Option<ID3D12Resource> = None;
++    let mut warp = None;
+     let ran = p.run(host, false, |list| {
+         // SAFETY: an open list of ours; the title's picture read where its
+         // layout holds a copy's read or bracketed to where one does; our
+@@ -2597,7 +2598,7 @@ fn streamline_frame(
+                 } else {
+                     let (read, unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE);
+                     crate::barriers::record_textures(list, &read);
+-                    let fw_src = if crate::framewarp::with_fg_active() {
++                    warp = if crate::framewarp::with_fg_active() {
+                         let fw_in = crate::framewarp::WarpFrameInputs {
+                             depth: inputs.copies.depth.clone(),
+                             depth_size: inputs.render,
+@@ -2619,7 +2620,8 @@ fn streamline_frame(
+                     } else {
+                         None
+                     };
+-                    let copy_from = fw_src.as_ref().unwrap_or(&shown.texture);
++                    let fw_src = warp.as_ref().and_then(|w| w.source());
++                    let copy_from = fw_src.unwrap_or(&shown.texture);
+                     list.ResourceBarrier(&[transition(kept, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                     list.CopyResource(kept, copy_from);
+                     list.ResourceBarrier(&[transition(kept, D3D12_RESOURCE_STATE_COPY_DEST, PICTURE_REST)]);
+@@ -2651,7 +2653,7 @@ fn streamline_frame(
+             }),
+         );
+     });
+-    p.retire(Box::new((hudless.clone(), inputs.copies.clone())));
++    p.retire(Box::new((hudless.clone(), inputs.copies.clone(), warp)));
+     if !ran || !tagged {
+         *held(&SL_WARPED) = None;
+         return off(&mut earlier, &FAILED[Generator::Dlss.index()], "tag_failed");
+diff --git a/crates/larp-gpu/src/framewarp.rs b/crates/larp-gpu/src/framewarp.rs
+index 2307dc8..8d8185d 100644
+--- a/crates/larp-gpu/src/framewarp.rs
++++ b/crates/larp-gpu/src/framewarp.rs
+@@ -1387,7 +1387,9 @@ impl FrameWarpEngine {
+         {
+             return false;
+         }
+-        self.output = out;
++        self.output = out.inspect(|resource| {
++            crate::hostmem::committed(crate::hostmem::Pool::FrameGen, &heap, resource);
++        });
+         self.out_size = size;
+         self.out_fmt = fmt;
+         true
+@@ -1402,9 +1404,23 @@ impl FrameWarpEngine {
+     }
+ }
+ 
++static ENGINE: OnceLock<Mutex<FrameWarpEngine>> = OnceLock::new();
++
+ fn engine() -> &'static Mutex<FrameWarpEngine> {
+-    static ENG: OnceLock<Mutex<FrameWarpEngine>> = OnceLock::new();
+-    ENG.get_or_init(|| Mutex::new(FrameWarpEngine::new()))
++    ENGINE.get_or_init(|| Mutex::new(FrameWarpEngine::new()))
++}
++
++/// The host sweep never creates an engine or waits for a recording. Each
++/// list holds its own output until it finishes. NGX stays on the present path.
++pub(crate) fn trim_inactive_output() {
++    let Some(engine) = ENGINE.get() else { return };
++    let Ok(mut eng) = engine.try_lock() else { return };
++    if active() {
++        return;
++    }
++    let retired = eng.output.take();
++    drop(eng);
++    drop(retired);
+ }
+ 
+ /// Releases resolution-dependent Frame Warp textures before swapchain resize.
+@@ -1444,6 +1460,19 @@ fn transition(
+     }
+ }
+ 
++/// Keep the recording until its list retires, even when evaluation failed.
++/// The transitions already recorded on that list refer to the output.
++pub(crate) struct RecordedWarp {
++    output: ID3D12Resource,
++    ready: bool,
++}
++
++impl RecordedWarp {
++    pub(crate) fn source(&self) -> Option<&ID3D12Resource> {
++        self.ready.then_some(&self.output)
++    }
++}
++
+ /// Records NVIDIA Reflex 2 Frame Warp on `list`, warping the HUDless 3D scene
+ /// (`hudless_tex`, in `hudless_state`, restored on exit) into a UAV output
+ /// texture left in `COPY_SOURCE` for the caller to copy to the swapchain back
+@@ -1458,7 +1487,7 @@ pub(crate) fn record_warp(
+     color_fmt: DXGI_FORMAT,
+     inputs: &WarpFrameInputs,
+     fg_active: bool,
+-) -> Option<ID3D12Resource> {
++) -> Option<RecordedWarp> {
+     if mode() == Mode::Off {
+         return None;
+     }
+@@ -1500,7 +1529,8 @@ pub(crate) fn record_warp(
+         eng.ngx_tried = true;
+         eng.ngx = NgxLatewarpState::new();
+     }
+-    if eng.ngx.is_none() {
++    if eng.ngx.as_ref()?.failed {
++        SKIPPED_FRAMES.fetch_add(1, Ordering::Relaxed);
+         return None;
+     }
+     if !eng.ensure_output(&host.device, out_size, color_fmt) {
+@@ -1579,9 +1609,12 @@ pub(crate) fn record_warp(
+         list.ResourceBarrier(&post);
+     }
+ 
++    let recording = RecordedWarp { output, ready: ok };
+     if !ok {
+         SKIPPED_FRAMES.fetch_add(1, Ordering::Relaxed);
+-        return None;
++        // A failed backend stays disabled. Keep only the list's reference.
++        eng.output = None;
++        return Some(recording);
+     }
+ 
+     ACTIVE_BACKEND.store(1, Ordering::Relaxed);
+@@ -1601,7 +1634,7 @@ pub(crate) fn record_warp(
+         );
+     }
+ 
+-    Some(output)
++    Some(recording)
+ }
+ 
+ #[cfg(test)]
+@@ -1787,3 +1820,70 @@ mod tests {
+         assert!(soft_clamp(-0.5, lim) > -lim);
+     }
+ }
++
++#[cfg(test)]
++#[test]
++#[ignore = "requires an isolated D3D12 graphics queue and Frame Warp engine"]
++fn inactive_output_lives_through_successful_and_failed_recordings() {
++    use crate::host::wait_test_support::QueueGate;
++    use crate::hostmem::{Place, Pool, now};
++    use std::time::Duration;
++
++    let host = crate::host::host().expect("D3D12 host");
++    let bytes = || now().pools[Pool::FrameGen as usize][Place::Card as usize];
++    let base = bytes();
++    let timeout = Duration::from_secs(5);
++    let src = D3D12_RESOURCE_STATE_COPY_SOURCE;
++    let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
++    for ready in [true, false] {
++        set_mode(Mode::On);
++        let mut eng = engine().lock().unwrap();
++        let size = [3840, 2160];
++        let fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
++        assert!(eng.ensure_output(&host.device, size, fmt));
++        let output = eng.output.clone().unwrap();
++        assert!(eng.ensure_output(&host.device, size, fmt));
++        assert_eq!(eng.output.as_ref(), Some(&output));
++        drop(eng);
++        let allocation = bytes() - base;
++        assert!(allocation > 0);
++        trim_inactive_output();
++        assert!(engine().lock().unwrap().output.is_some());
++
++        let list = host.new_list().unwrap();
++        // SAFETY: model the barriers recorded around NGX without invoking it.
++        // The list holds the output through the fence even on a failed warp.
++        let fence: ID3D12Fence = unsafe {
++            list.list.ResourceBarrier(&[transition(&output, src, uav), transition(&output, uav, src)]);
++            host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap()
++        };
++        let recording = RecordedWarp { output, ready };
++        assert_eq!(recording.source().is_some(), ready);
++        list.hold(Box::new(recording));
++        list.close();
++        let gate = QueueGate::new(host, crate::queues::GRAPHICS, timeout);
++        host.run_own(&list.list, &fence, 1, None).unwrap();
++
++        let busy = engine().lock().unwrap();
++        set_mode(Mode::Off);
++        trim_inactive_output();
++        assert!(busy.output.is_some());
++        drop(busy);
++        trim_inactive_output();
++        assert!(engine().lock().unwrap().output.is_none());
++        assert_eq!(bytes(), base + allocation);
++        assert!(gate.is_closed());
++        drop(gate);
++        let deadline = Instant::now() + timeout;
++        // SAFETY: the queue signals this live fence after the submitted list.
++        while unsafe { fence.GetCompletedValue() } == 0 {
++            assert!(Instant::now() < deadline, "output fence timeout");
++            std::thread::sleep(Duration::from_millis(1));
++        }
++        // SAFETY: the device stays live for the test process.
++        unsafe { host.device.GetDeviceRemovedReason() }.unwrap();
++        list.release();
++        assert_eq!(bytes(), base);
++        eprintln!("warp source={ready} released {allocation} bytes after the list");
++    }
++}
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 8229efa..f791954 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -744,6 +744,7 @@ fn sweep() {
+     let finished = finished();
+     crate::shadow::trim_uploads(finished, now);
+     crate::heapfeed::trim_uploads(finished, now);
++    crate::framewarp::trim_inactive_output();
+ }
+ 
+ /// The number of the last submission finished (waited for, or landed).
+@@ -16493,13 +16494,15 @@ impl Host {
+             } else {
+                 None
+             };
+-            let copy_src = sl_warped.as_ref().or(direct_warped.as_ref()).unwrap_or(texture);
++            let copy_src = sl_warped.as_ref()
++                .or_else(|| direct_warped.as_ref().and_then(|w| w.source()))
++                .unwrap_or(texture);
+             list.CopyResource(&back, copy_src);
+             if let Some(ref w) = sl_warped {
+                 copy.hold(Box::new(w.clone()));
+             }
+-            if let Some(ref w) = direct_warped {
+-                copy.hold(Box::new(w.clone()));
++            if let Some(w) = direct_warped {
++                copy.hold(Box::new(w));
+             }
+             if xefg {
+                 if let Some(inputs) = crate::xefg::tag(list, texture, D3D12_RESOURCE_STATE_COPY_SOURCE, [width, height]) {
+diff --git a/crates/larp-gpu/src/hostmem.rs b/crates/larp-gpu/src/hostmem.rs
+index b3d6572..7484e5e 100644
+--- a/crates/larp-gpu/src/hostmem.rs
++++ b/crates/larp-gpu/src/hostmem.rs
+@@ -81,7 +81,7 @@ pub(crate) enum Pool {
+     /// (`crate::descriptor::host`), the walks' directory and tables
+     /// (`crate::memory`), buffers a list's copy goes through.
+     Bind,
+-    /// Frame generation's own textures (`crate::dlssfg`).
++    /// Frame generation's textures (`crate::dlssfg`) and the Frame Warp output.
+     FrameGen,
+     /// The sharpening pass's copy of the upscaled picture (`crate::sharpen`).
+     Sharpen,

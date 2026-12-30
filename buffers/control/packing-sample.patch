@@ -1,0 +1,74 @@
+diff --git a/crates/larp-gpu/src/copyheaps.rs b/crates/larp-gpu/src/copyheaps.rs
+index 9e4fd39fbdc94a17741d790f5dfc74c0926456d0..76f9c8e87e08cb121bf431a220f7eef4d7f26be0 100644
+--- a/crates/larp-gpu/src/copyheaps.rs
++++ b/crates/larp-gpu/src/copyheaps.rs
+@@ -191,6 +191,69 @@ fn hold(buffer: &ID3D12Resource, heap: &ID3D12Heap) -> bool {
+     }
+ }
+ 
++/// Process-local workload for A/B tests. Run each mix and seed in a fresh process.
++#[cfg(test)]
++#[test]
++#[ignore = "requires a D3D12 device and LARP_PACK_COPIES=1"]
++fn sample_copy_heap_mix() {
++    use crate::hostmem::{Place, Pool, now};
++    let host = crate::host::host().expect("D3D12 host");
++    assert!(crate::cardmem::pack_copies());
++    let bytes = || now().pools[Pool::Copies as usize][Place::Card as usize];
++    let base = bytes();
++    let mix = std::env::var("LARP_TEST_COPY_MIX").expect("mix");
++    let seed: u32 = std::env::var("LARP_TEST_COPY_SEED").expect("seed").parse().unwrap();
++    let (a, b) = match mix.as_str() {
++        "small" => (100, 100),
++        "mostly" => (90, 98),
++        "mixed" => (65, 85),
++        "even" => (34, 67),
++        "large" => (0, 0),
++        _ => panic!("unknown mix"),
++    };
++    let mut state = 0x9e37_79b9 ^ seed;
++    let mut next = || {
++        state ^= state << 13;
++        state ^= state >> 17;
++        state ^= state << 5;
++        state
++    };
++    const N: usize = 512;
++    let sizes: Vec<_> = (0..N).map(|_| {
++        let v = next() % 100;
++        STEP * if v < a { 1 } else if v < b { 2 } else { 3 }
++    }).collect();
++    let mut copies = Vec::with_capacity(N);
++    let start = std::time::Instant::now();
++    for &size in &sizes {
++        copies.push(buffer(size, |heap, offset| host.uav_buffer_from(heap, offset, size)).unwrap());
++    }
++    let micros = start.elapsed().as_micros();
++    let peak = bytes() - base;
++    let [placed, heaps, refused] = counts();
++    assert_eq!((placed, refused), (N as u64, 0));
++    assert_eq!(peak, heaps * SLAB);
++    let mut spans: Vec<_> = copies.iter().zip(&sizes).map(|(copy, size)| {
++        // SAFETY: all buffers are alive until the span check finishes.
++        let at = unsafe { copy.GetGPUVirtualAddress() };
++        (at, at + size)
++    }).collect();
++    spans.sort_unstable();
++    assert!(spans.windows(2).all(|p| p[0].1 <= p[1].0));
++    for n in (1..N).rev() {
++        copies.swap(n, (next() as usize) % (n + 1));
++    }
++    copies.truncate(N / 8);
++    let kept = bytes() - base;
++    crate::shadow::let_go_idle();
++    let swept = bytes() - base;
++    drop(copies);
++    crate::shadow::let_go_idle();
++    let idle = bytes() - base;
++    let payload: u64 = sizes.iter().sum();
++    eprintln!("sample,{mix},{seed},{payload},{heaps},{peak},{kept},{swept},{idle},{micros}");
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::{Cutter, MOST, SLAB, packed};

@@ -1,0 +1,36 @@
+diff --git a/crates/larp-gpu/src/framewarp.rs b/crates/larp-gpu/src/framewarp.rs
+index 2307dc8ea3e025c39629126aaebf859aba1b445d..8d9d27565f02da257e599762a9b8e27c743892e3 100644
+--- a/crates/larp-gpu/src/framewarp.rs
++++ b/crates/larp-gpu/src/framewarp.rs
+@@ -1787,3 +1787,31 @@ mod tests {
+         assert!(soft_clamp(-0.5, lim) > -lim);
+     }
+ }
++
++#[cfg(test)]
++#[test]
++#[ignore = "requires a fresh D3D12 process for Frame Warp output retention"]
++fn control_framewarp_keeps_idle_output() {
++    use crate::hostmem::{Place, Pool, now};
++    let host = crate::host::host().expect("D3D12 host");
++    let bytes = || now().pools[Pool::FrameGen as usize][Place::Card as usize];
++    let base = bytes();
++    set_mode(Mode::On);
++    let output = {
++        let mut eng = engine().lock().unwrap();
++        assert!(eng.ensure_output(&host.device, [3840, 2160], DXGI_FORMAT_R8G8B8A8_UNORM));
++        eng.output.clone().unwrap()
++    };
++    // Instrument the original, otherwise untagged allocation for this control only.
++    assert_eq!(bytes(), base);
++    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
++    crate::hostmem::committed(Pool::FrameGen, &heap, &output);
++    let size = bytes() - base;
++    assert!(size > 0);
++    drop(output);
++    set_mode(Mode::Off);
++    before_resize();
++    assert!(engine().lock().unwrap().output.is_some());
++    assert_eq!(bytes(), base + size);
++    eprintln!("retained Frame Warp output after switch-off and resize: {size} bytes");
++}

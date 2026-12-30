@@ -1,0 +1,31 @@
+diff --git a/crates/larp-gpu/src/copyheaps.rs b/crates/larp-gpu/src/copyheaps.rs
+index 9e4fd39fbdc94a17741d790f5dfc74c0926456d0..f661e194e379e5e5762af7c51e5449a58c647a4d 100644
+--- a/crates/larp-gpu/src/copyheaps.rs
++++ b/crates/larp-gpu/src/copyheaps.rs
+@@ -245,3 +245,26 @@ mod tests {
+         }
+     }
+ }
++
++#[cfg(test)]
++#[test]
++#[ignore = "requires an isolated D3D12 process with LARP_PACK_COPIES=1"]
++fn control_mixed_copy_placements() {
++    use crate::hostmem::{Place, Pool, now};
++    let host = crate::host::host().expect("D3D12 host");
++    assert!(crate::cardmem::pack_copies());
++    let bytes = || now().pools[Pool::Copies as usize][Place::Card as usize];
++    let base = bytes();
++    let mut copies = Vec::new();
++    for units in [3, 2, 1, 2].into_iter().cycle().take(256) {
++        let size = units * STEP;
++        let copy = buffer(size, |heap, offset| host.uav_buffer_from(heap, offset, size)).unwrap();
++        copies.push(copy);
++    }
++    let peak = bytes() - base;
++    assert_eq!(peak, 192 * SLAB);
++    assert_eq!(counts(), [256, 192, 0]);
++    drop(copies);
++    assert_eq!(bytes() - base, SLAB);
++    eprintln!("single open heap: 256 mixed buffers, {peak} peak heap bytes, {} idle", bytes() - base);
++}

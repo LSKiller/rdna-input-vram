@@ -1,0 +1,225 @@
+From da645f2a5315de498d7e49d46d7cdfeb4a1559e3 Mon Sep 17 00:00:00 2001
+From: LSKiller <222467431+LSKiller@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 12:54:44 +0100
+Subject: [PATCH 18] Pack small GPU copies into the unused end of the preceding
+ heap
+
+Keep at most one previous 256 KiB heap until the current one fills, rolls over or the next sweep can drop it. Never reuse an allocated range. Keep each placed buffer responsible for its own heap and test disjoint addresses, allocation failures and ownership after a sweep.
+---
+ crates/larp-gpu/src/copyheaps.rs | 168 +++++++++++++++++++++++++++----
+ crates/larp-gpu/src/shadow.rs    |   1 +
+ 2 files changed, 149 insertions(+), 20 deletions(-)
+
+diff --git a/crates/larp-gpu/src/copyheaps.rs b/crates/larp-gpu/src/copyheaps.rs
+index 9e4fd39..f0f2d99 100644
+--- a/crates/larp-gpu/src/copyheaps.rs
++++ b/crates/larp-gpu/src/copyheaps.rs
+@@ -14,9 +14,10 @@
+ //! bytes of the card's memory, buffers only, from the heap's first byte up:
+ //! four copies of 64 KiB to a heap. A place is used once. The heap is new
+ //! and made zeroed, so a copy placed in it is zeroed as a committed one is,
+-//! with no clear. A heap a copy no longer fits into is let go here; each
+-//! copy placed in it holds it (private data), so it goes with the last of
+-//! them, and the pool counts it whole until then.
++//! with no clear. If a copy needs a new heap, its smaller neighbours can
++//! still use the untouched end of the preceding heap. Each buffer holds its
++//! heap through private data, so a heap stays counted until its last owner
++//! lets go.
+ //!
+ //! Copies come and go by the thousand a minute, and a heap stays as long as
+ //! any of its copies: replaying the trace's copies, heaps of 256 KiB held
+@@ -75,13 +76,59 @@ fn packed(size: u64) -> bool {
+     size <= MOST
+ }
+ 
+-/// The heap being filled.
+-struct Filling {
+-    heap: ID3D12Heap,
++struct Filling<H> {
++    heap: H,
+     cutter: Cutter,
+ }
+ 
+-static FILLING: Mutex<Option<Filling>> = Mutex::new(None);
++/// Try the preceding heap's unused end first, only until the current
++/// heap fills or rolls over. This keeps at most one extra 256 KiB heap.
++/// Every cutter still advances in one direction, even on a failed placement.
++struct OpenHeaps<H> {
++    current: Option<Filling<H>>,
++    previous: Option<Filling<H>>,
++}
++
++impl<H: Clone> OpenHeaps<H> {
++    const fn new() -> Self {
++        Self { current: None, previous: None }
++    }
++
++    fn cut(slot: &mut Option<Filling<H>>, size: u64) -> Option<(H, u64)> {
++        let f = slot.as_mut()?;
++        let offset = f.cutter.cut(size)?;
++        let heap = if f.cutter.used == SLAB { slot.take()?.heap } else { f.heap.clone() };
++        Some((heap, offset))
++    }
++
++    fn place(&mut self, size: u64, make: impl FnOnce() -> Option<H>) -> Option<(H, u64)> {
++        if let Some(place) = Self::cut(&mut self.previous, size) {
++            return Some(place);
++        }
++        if let Some(place) = Self::cut(&mut self.current, size) {
++            if self.current.is_none() {
++                self.previous = None;
++            }
++            return Some(place);
++        }
++        let mut cutter = Cutter::default();
++        let offset = cutter.cut(size)?;
++        let heap = make()?;
++        self.previous = self.current.replace(Filling { heap: heap.clone(), cutter });
++        Some((heap, offset))
++    }
++}
++
++static FILLING: Mutex<OpenHeaps<ID3D12Heap>> = Mutex::new(OpenHeaps::new());
++
++/// End the extra heap's lifetime at the next host sweep between bursts.
++/// Buffers already placed in it still hold their own references.
++pub(crate) fn trim_previous() {
++    let Ok(mut open) = FILLING.try_lock() else { return };
++    let previous = open.previous.take();
++    drop(open);
++    drop(previous);
++}
+ 
+ /// Copies placed in heaps here, heaps made, and copies made committed for a
+ /// place refused.
+@@ -129,20 +176,8 @@ fn make() -> Option<ID3D12Heap> {
+     Some(heap)
+ }
+ 
+-/// A place for a copy of `size` bytes: a heap and the offset in it. A new
+-/// heap where the one being filled has no room.
+ fn place(size: u64) -> Option<(ID3D12Heap, u64)> {
+-    let mut filling = FILLING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+-    if let Some(f) = filling.as_mut()
+-        && let Some(offset) = f.cutter.cut(size)
+-    {
+-        return Some((f.heap.clone(), offset));
+-    }
+-    let heap = make()?;
+-    let mut cutter = Cutter::default();
+-    let offset = cutter.cut(size)?;
+-    *filling = Some(Filling { heap: heap.clone(), cutter });
+-    Some((heap, offset))
++    FILLING.lock().unwrap_or_else(std::sync::PoisonError::into_inner).place(size, make)
+ }
+ 
+ /// The buffer of a copy of `size` bytes, placed by `make` in a heap shared
+@@ -245,3 +280,96 @@ mod tests {
+         }
+     }
+ }
++
++#[cfg(test)]
++mod packing_tests {
++    use super::*;
++
++    #[test]
++    fn short_sequences_use_disjoint_ranges_and_no_more_heaps_than_single_heap_packing() {
++        // Enumerate all aligned sizes which fit, checking every prefix.
++        const N: usize = 9;
++        for mut sequence in 0..3_usize.pow(N as u32) {
++            let mut heaps = OpenHeaps::new();
++            let mut used = [0u64; N];
++            let mut made = 0;
++            let mut single = Cutter::default();
++            let mut baseline = 1;
++            for _ in 0..N {
++                let size = (sequence % 3 + 1) as u64 * STEP;
++                sequence /= 3;
++                if single.cut(size).is_none() {
++                    baseline += 1;
++                    single = Cutter::default();
++                    assert_eq!(single.cut(size), Some(0));
++                }
++                let (i, offset) = heaps.place(size, || {
++                    made += 1;
++                    Some(made - 1)
++                }).unwrap();
++                assert_eq!(used[i], offset);
++                used[i] += size;
++                assert!(used[i] <= SLAB);
++                assert!(made <= baseline);
++            }
++        }
++    }
++
++    #[test]
++    fn failed_growth_preserves_both_unused_ends() {
++        let mut open = OpenHeaps::new();
++        assert_eq!(open.place(3 * STEP, || Some(0)), Some((0, 0)));
++        assert_eq!(open.place(2 * STEP, || Some(1)), Some((1, 0)));
++        assert_eq!(open.place(3 * STEP, || None), None);
++        assert_eq!(open.place(u64::MAX, || panic!("oversized")), None);
++        assert_eq!(open.place(1, || None), Some((0, 3 * STEP)));
++        assert_eq!(open.place(STEP + 1, || None), Some((1, 2 * STEP)));
++        assert!(open.previous.is_none() && open.current.is_none());
++    }
++
++    #[test]
++    #[ignore = "requires an isolated D3D12 process with LARP_PACK_COPIES=1"]
++    fn mixed_copies_keep_only_the_heaps_they_own() {
++        use crate::hostmem::{Place, Pool, now};
++        let host = crate::host::host().expect("D3D12 host");
++        assert!(crate::cardmem::pack_copies());
++        let bytes = || now().pools[Pool::Copies as usize][Place::Card as usize];
++        let base = bytes();
++        let allocate = |units: u64| {
++            let size = units * STEP;
++            buffer(size, |heap, offset| host.uav_buffer_from(heap, offset, size)).unwrap()
++        };
++        let mut copies = Vec::new();
++        let mut spans = Vec::new();
++        for units in [3, 2, 1, 2].into_iter().cycle().take(256) {
++            let copy = allocate(units);
++            // SAFETY: query a live buffer, kept until the range check below.
++            let start = unsafe { copy.GetGPUVirtualAddress() };
++            spans.push((start, start + units * STEP));
++            copies.push(copy);
++        }
++        spans.sort_unstable();
++        assert!(spans.windows(2).all(|p| p[0].1 <= p[1].0));
++        assert_eq!(counts(), [256, 128, 0]);
++        let peak = bytes() - base;
++        assert_eq!(peak, 128 * SLAB);
++        let last = copies[0].clone();
++        drop(copies);
++        assert_eq!(bytes(), base + SLAB);
++        drop(last);
++        assert_eq!(bytes(), base);
++
++        // A sweep can forget the earlier end while a placed buffer still owns it.
++        let previous = allocate(3);
++        let current = allocate(2);
++        trim_previous();
++        assert_eq!(bytes(), base + 2 * SLAB);
++        drop(previous);
++        assert_eq!(bytes(), base + SLAB);
++        let next = allocate(2);
++        assert_eq!(bytes(), base + SLAB);
++        drop((current, next));
++        assert_eq!(bytes(), base);
++        eprintln!("256 mixed buffers, {peak} peak heap bytes, zero idle");
++    }
++}
+diff --git a/crates/larp-gpu/src/shadow.rs b/crates/larp-gpu/src/shadow.rs
+index fd21177..0a2df60 100644
+--- a/crates/larp-gpu/src/shadow.rs
++++ b/crates/larp-gpu/src/shadow.rs
+@@ -2341,6 +2341,7 @@ pub(crate) fn window_use() -> [u64; 7] {
+ /// The next read of that memory makes a new copy and copies the window
+ /// again. Called before a submission starts, by the thread that submits.
+ pub(crate) fn let_go_idle() {
++    crate::copyheaps::trim_previous();
+     const IDLE_FRAMES: u64 = 4;
+     let gone: Vec<Arc<Shadow>> = {
+         // Held from the look to the removal: `loose` hands a copy out

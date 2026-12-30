@@ -16,6 +16,10 @@ A separate integration run merged the published branches for #66, #65 and #64 (t
 
 [Experiments 13–16 and hardware checks](streaming/README.md) cover Streamline tag images, speculative ray tracing heaps, old depth and motion sizes, and the admission of optional copies during texture streaming. These four patches are separate from the open reviews. Each includes a regression test. The baseline comparisons use real D3D12 resources on a Radeon RX 9070 XT and controlled inputs.
 
+[Experiments 17 and 18](buffers/README.md) cover Frame Warp output lifetime and packing small GPU buffers. A [40-pair D3D12 comparison](buffers/packing.csv) shows both peak reductions and cases with higher retained memory after a partial release. The patch for each experiment applies directly to the base revision.
+
+Use the [local CSV reader](TESTING.md#compare-logs-without-sharing-raw-data) to compare the layer's accounting with Windows local and shared memory on a real run. It reads both summary lines and the more frequent host device reports.
+
 ## Initial review
 
 Eight independent Rust patches for review against **v1.5.0-pre.4.1** at `5564fcdbd3b48e52b9ccdd1167502db2a4d4c854`. Each patch includes a regression test and applies directly to that revision. If you have the first four patches, apply only **05–08**.
