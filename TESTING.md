@@ -44,6 +44,10 @@ try {
 
 With the same test-only selection code, six cases from `Reviews` and 16 from `RayTracing` passed on **each** of an RX 9070 XT and an integrated AMD Radeon. These are repeat runs of existing checks. On the integrated device D3D12 reported unified memory. Pool readings track resource lifetime there and do not imply an equal reduction in dedicated VRAM.
 
+### Optional idle heap check
+
+The [patch 27 guide](ownedtail/README.md) covers the nearly full copy heap and the effect on the next allocation. It includes a test with a gated command queue and a separate comparison using GPU-owned windows. Use `--expect 14` with that patch alone or `--expect 33` on top of `WithNext`. No named checkout includes it by default.
+
 ## Existing shader cache test directory
 
 On Windows the process ID can be reused while a previous writer test's pack directory is still present. If `pipeline::blobs::tests::flush_waits_for_writes_on_every_shard` fails with OS error 183 (`AlreadyExists`), use a fresh temporary directory for the tests or apply the [optional test fix](tools/blob-test-directories.patch) in a disposable checkout.

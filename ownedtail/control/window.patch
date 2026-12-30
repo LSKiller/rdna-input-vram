@@ -1,0 +1,126 @@
+diff --git a/crates/larp-gpu/src/ownedslab.rs b/crates/larp-gpu/src/ownedslab.rs
+--- a/crates/larp-gpu/src/ownedslab.rs
++++ b/crates/larp-gpu/src/ownedslab.rs
+@@ -271,4 +271,108 @@
+         assert_eq!(fit(ALIGN, 3 * ALIGN), Some((ALIGN, 4 * ALIGN)));
+         assert_eq!(fit(ALIGN + 1, ALIGN), Some((2 * ALIGN, 3 * ALIGN)));
++    }
++
++    #[test]
++    #[ignore = "isolated D3D12 diagnostic for GPU-owned windows"]
++    fn measure_window_refill() {
++        use crate::hostmem::{Place, Pool, now};
++        use crate::shadow::Shadow;
++        use std::time::{Duration, Instant};
++
++        let patched = match std::env::var("RDNA_EXPECT_TRIM").as_deref() {
++            Ok("0") => false,
++            Ok("1") => true,
++            _ => panic!("set RDNA_EXPECT_TRIM to 0 for control or 1 for the guarded patch"),
++        };
++        let pool = || now().pools[Pool::Copies as usize][Place::Card as usize];
++        let cap = |high: bool| {
++            crate::cardmem::ask(Some(if high { 1 << 20 } else { 4 << 30 }));
++            std::thread::sleep(Duration::from_millis(80));
++            let f = crate::cardmem::figures().unwrap();
++            assert_eq!(f.used > f.budget, high);
++            assert!(high || f.used < f.target());
++        };
++        crate::cardmem::ask(Some(4 << 30));
++        let host = crate::host::host().unwrap();
++        assert!(crate::cardmem::tight_budget());
++        assert!(!crate::renderopt::release_held());
++        assert!(crate::cardmem::pack_copies());
++        // Four successful small copies set the policy observed by the sweep.
++        for _ in 0..4 {
++            drop(crate::copyheaps::buffer(ALIGN, |heap, offset| {
++                host.owned_title_buffer(ALIGN, Some((heap, offset)))
++            }).unwrap());
++        }
++        let [placed, _, refused] = crate::copyheaps::counts();
++        assert!(placed >= 4);
++        assert_eq!(refused, 0);
++        // Lengths in bytes. 192 KiB + 1 and 256 KiB have the same placement.
++        let cases: [(u64, &[u64]); 8] = [
++            (4, &[ALIGN, ALIGN, ALIGN, ALIGN]),
++            (4, &[2 * ALIGN, 2 * ALIGN]),
++            (4, &[3 * ALIGN, ALIGN]),
++            (4, &[3 * ALIGN]),
++            (4, &[3 * ALIGN + 1]),
++            (4, &[4 * ALIGN]),
++            (4, &[5 * ALIGN]),
++            (5, &[4 * ALIGN]),
++        ];
++        for pass in 0..4 {
++            for recovered in [false, true] {
++                for (id, (gap, lens)) in cases.iter().copied().enumerate() {
++                    let room = gap * ALIGN;
++                    cap(false);
++                    let baseline = pool();
++                    for i in 0..16 {
++                        let len = if i == 15 { LARGEST - room } else { LARGEST };
++                        drop(Shadow::test_window(i * LARGEST, len));
++                    }
++                    assert_eq!(COUNTS.live.load(Relaxed), 0);
++                    assert_eq!(SLABS.lock().unwrap().now.as_ref().unwrap().next, HEAP - room);
++                    assert_eq!(pool(), baseline + HEAP);
++                    cap(true);
++                    for _ in 0..11 {
++                        crate::heaps::trim_idle_card_spare();
++                    }
++                    let trimmed = patched && gap == 4;
++                    let idle = pool() - baseline;
++                    assert_eq!(idle, if trimmed { 0 } else { HEAP });
++                    if recovered {
++                        cap(false);
++                    }
++                    let [before, _, refused] = crate::copyheaps::counts();
++                    let mut live = Vec::with_capacity(lens.len());
++                    let at = Instant::now();
++                    for (i, &len) in lens.iter().enumerate() {
++                        live.push(Shadow::test_window((16 + i as u64) * LARGEST, len));
++                    }
++                    let elapsed = at.elapsed().as_nanos();
++                    let [after, _, errors] = crate::copyheaps::counts();
++                    assert_eq!(refused, errors);
++                    let packed = after - before;
++                    let size: u64 = lens.iter().map(|n| n.next_multiple_of(ALIGN)).sum();
++                    let slab = COUNTS.live.load(Relaxed);
++                    let fallback = !recovered && (trimmed || size > room);
++                    assert_eq!(slab, if fallback { 0 } else { size });
++                    let packable = lens.iter().filter(|&&n| n <= crate::copyheaps::MOST).count();
++                    assert_eq!(packed, if fallback { packable as u64 } else { 0 });
++                    let committed = if fallback { lens.len() as u64 - packed } else { 0 };
++                    let held = pool();
++                    drop(live);
++                    let end = pool();
++                    assert_eq!(COUNTS.live.load(Relaxed), 0);
++                    assert!(end <= held);
++                    eprintln!(
++                        "rdna_window {pass},{recovered},{id},{room},{idle},{slab},{packed},{committed},{baseline},{held},{end},{elapsed}"
++                    );
++                    let old = SLABS.lock().unwrap().now.take();
++                    drop(old);
++                    assert_eq!(COUNTS.kept.load(Relaxed), 0);
++                }
++            }
++        }
++        crate::cardmem::ask(None);
++        // SAFETY: this test still holds the device used above.
++        unsafe { host.device.GetDeviceRemovedReason() }.unwrap();
+     }
+
+diff --git a/crates/larp-gpu/src/shadow.rs b/crates/larp-gpu/src/shadow.rs
+--- a/crates/larp-gpu/src/shadow.rs
++++ b/crates/larp-gpu/src/shadow.rs
+@@ -2611,4 +2611,10 @@
+     }
+
++    // Only the allocation path. No mapping, title access or game data is needed.
++    #[cfg(test)]
++    pub(crate) fn test_window(start: u64, len: u64) -> Self {
++        Self::owned_copy(start, len, true).unwrap()
++    }
++
+     fn new(buffer: ID3D12Resource, data: *mut u8, gpu: u64, start: u64, len: u64) -> Shadow {
+         let pages = (start + len).div_ceil(PAGE as u64) - start / PAGE as u64;

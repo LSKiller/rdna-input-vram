@@ -54,9 +54,15 @@ git -C vodka-next rev-parse 'HEAD^{tree}'
 
 The [GPU runner](tools/gpu_checks.py) accepts `--expect 16` for `VramNext` and `--expect 32` for `WithNext`. Use `--skip-large-heap --expect 31` on smaller adapters with `WithNext`. The [adapter selector](tools/d3d12-test-adapter.patch) confirmed 4 of the 16 checks and 19 of the 32 on each of the two Radeon devices. These counts overlap with the separate GPU checks.
 
-Run `python -B tools/test_measurements.py` from this guide directory to verify the case coverage, order balance and memory differences in all 800 published pairs. This checks the CSV files offline. The three individual guides explain how to collect fresh results.
+Run `python -B tools/test_measurements.py` from this guide directory to verify the case coverage, order balance and memory differences in the 800 pairs for patches 24–26 and the [372 timed observations](guidecache/submissions.csv) from real host submissions. This checks the CSV files offline. The three individual guides explain how to collect fresh results.
 
 A local merge check covered every subset of the four PR heads and the three independent additions. All 448 ways to add one missing change to a subset converged on one source tree per resulting set. Compare `Upstream` to `VramNext` or `FourReviews` to `WithNext`. Use the separate control patches only to reproduce the measurements.
+
+### Separate test for a nearly full copy heap
+
+[Patch 27](ownedtail/README.md) lets an idle 16 MiB heap go after eleven over-budget checks on a small memory budget. It is an optional patch outside the PRs and `test/vram-next`. The next request can become slower. The [window test](ownedtail/windows.csv) compares four 64 KiB copies with one 256 KiB copy through the application's allocation path.
+
+The patch alone passed 1,864 workspace tests and 14 isolated GPU checks. On top of `WithNext` it passed 1,900 and 33. Across the four PRs and four experiments, all 1,024 ways of adding one missing change to a subset converged on one source tree per resulting set. The offline checks also validate the 960 paired heap trials, 256 paired window trials and 96 additional timed submissions.
 
 ## Reproduce the earlier comparisons
 

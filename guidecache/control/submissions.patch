@@ -1,0 +1,101 @@
+diff --git a/crates/larp-gpu/src/rr/convert.rs b/crates/larp-gpu/src/rr/convert.rs
+index 6421e64..ec76be3 100644
+--- a/crates/larp-gpu/src/rr/convert.rs
++++ b/crates/larp-gpu/src/rr/convert.rs
+@@ -757,2 +757,96 @@ mod tests {
+
++    // Real host submissions and the normal memory sweep. The launch cap only
++    // affects this process. No test calls the trimming helper directly.
++    #[test]
++    #[ignore = "isolated D3D12 conversion and timed launch-budget comparison"]
++    fn measure_guide_submission_pressure() {
++        use crate::hostmem::{Place, Pool, now};
++        use std::time::{Duration, Instant};
++
++        let expect_trim = match std::env::var("RDNA_EXPECT_TRIM").as_deref() {
++            Ok("0") => false,
++            Ok("1") => true,
++            _ => panic!("set RDNA_EXPECT_TRIM to 0 for control or 1 for patch 26"),
++        };
++        let host = crate::host::host().unwrap();
++        let size = [1920, 1080];
++        let textures: Vec<_> = (0..4).map(|_| create_texture(&host.device, size, FORMAT).unwrap()).collect();
++        let hit = create_texture(&host.device, size, HIT_FORMAT).unwrap();
++        let inputs = std::array::from_fn(|i| Input { texture: &textures[i], view_format: 0 });
++        let kinds = Kinds::of(&Map::parse(super::super::BUILT_IN).unwrap());
++        let pool = || now().pools[Pool::RayReconstruction as usize][Place::Card as usize];
++        let baseline = pool();
++        let used = || pool() - baseline;
++        let submit = |distance: bool, mask: bool| {
++            let list = host.new_list().unwrap();
++            let out = record(
++                &list, size, kinds, &inputs, distance.then_some(&hit), mask.then_some(&textures[0]), None,
++            )
++            .unwrap();
++            assert_eq!(out.hit.is_some(), distance);
++            assert_eq!(out.reactive.is_some(), mask);
++            list.close();
++            drop(out);
++            host.execute(&[&list]);
++            list.release();
++            // SAFETY: query this same device after synchronous submission.
++            unsafe { host.device.GetDeviceRemovedReason() }.unwrap();
++        };
++        // Include any fixed setup in the primary baseline, then measure each addition.
++        submit(false, false);
++        let primary = used();
++        submit(true, false);
++        let with_hit = used();
++        submit(true, true);
++        let full = used();
++        assert!(0 < primary && primary < with_hit && with_hit < full);
++        let with_mask = primary + (full - with_hit);
++        let started = Instant::now();
++        let phase = |name: &str, high: bool, want: [bool; 2], after: u64, count: usize| {
++            crate::cardmem::ask(high.then_some(1 << 20));
++            let mut first = None;
++            for step in 1..=count {
++                std::thread::sleep(Duration::from_millis(1050));
++                let at = crate::cardmem::figures().expect("local DXGI usage");
++                if high {
++                    assert_eq!(at.budget, 1 << 20);
++                    assert!(at.used > at.budget);
++                } else {
++                    assert_eq!(at.budget, at.system);
++                    assert!(at.used < at.target());
++                }
++                let begin = Instant::now();
++                let span = begin.duration_since(*first.get_or_insert(begin));
++                submit(want[0], want[1]);
++                let remaining = used();
++                eprintln!(
++                    "rdna_guide_submit {name},{step},{},{},{},{},{},{},{},{},{},{}",
++                    started.elapsed().as_millis(), span.as_millis(), at.used, at.budget, primary,
++                    with_hit, with_mask, full, remaining, begin.elapsed().as_micros()
++                );
++                let trimmed = expect_trim && step >= 6;
++                assert_eq!(remaining, if trimmed { after } else { full }, "{name} sample {step}");
++                if trimmed {
++                    assert!(span >= Duration::from_secs(5));
++                }
++            }
++        };
++        phase("normal", false, [false, false], full, 6);
++        phase("mask", true, [true, false], with_hit, 6);
++        submit(true, true);
++        assert_eq!(used(), full);
++        // New mask stays warm, hit is now idle. Each output gets its own latch.
++        phase("hit", true, [false, false], with_mask, 6);
++        submit(true, true);
++        assert_eq!(used(), full);
++        phase("repeated", true, [false, false], full, 6);
++        phase("recover", false, [false, false], full, 1);
++        phase("both", true, [false, false], primary, 6);
++        crate::cardmem::ask(None);
++        submit(true, true);
++        assert_eq!(used(), full);
++        release_targets();
++        assert_eq!(pool(), baseline);
++    }
++
+     fn fill_counted(

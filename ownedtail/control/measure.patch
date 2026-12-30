@@ -1,0 +1,169 @@
+diff --git a/crates/larp-gpu/src/ownedslab.rs b/crates/larp-gpu/src/ownedslab.rs
+--- a/crates/larp-gpu/src/ownedslab.rs
++++ b/crates/larp-gpu/src/ownedslab.rs
+@@ -267,3 +267,165 @@ mod tests {
+
++    // Real timed submissions first. The remaining cases exercise the next
++    // burst under controlled pressure, including the normal fallback path.
++    #[test]
++    #[ignore = "isolated D3D12 owned-copy pressure diagnostic"]
++    fn measure_owned_tail_pressure() {
++        use crate::hostmem::{Place, Pool, now};
++        use std::time::{Duration, Instant};
++
++        let expect_trim = match std::env::var("RDNA_EXPECT_TRIM").as_deref() {
++            Ok("0") => false,
++            Ok("1") => true,
++            _ => panic!("set RDNA_EXPECT_TRIM to 0 for control or 1 for the guarded patch"),
++        };
++        let pause = |ms| std::thread::sleep(Duration::from_millis(ms));
++        crate::cardmem::ask(Some(4 << 30));
++        let host = crate::host::host().unwrap();
++        assert!(crate::cardmem::tight_budget());
++        let pool = || now().pools[Pool::Copies as usize][Place::Card as usize];
++        let draw = || {
++            let list = host.new_list().unwrap();
++            list.close();
++            host.execute(&[&list]);
++            list.release();
++        };
++        let owned = |size| {
++            let (heap, offset, placed) = place(size)?;
++            let buffer = host.owned_title_buffer(size, Some((&heap, offset))).unwrap();
++            assert!(crate::poolheap::hold(&buffer, &heap));
++            Some((buffer, Some(placed)))
++        };
++        let copy = |size| {
++            owned(size).unwrap_or_else(|| {
++                let b = crate::copyheaps::buffer(size, |heap, offset| {
++                    host.owned_title_buffer(size, Some((heap, offset)))
++                })
++                .or_else(|| host.owned_title_buffer(size, None)).unwrap();
++                (b, None)
++            })
++        };
++        let reset = || {
++            let old = SLABS.lock().unwrap().now.take();
++            drop(old);
++            assert_eq!(COUNTS.kept.load(Relaxed), 0);
++        };
++        let cap = |high: bool| {
++            crate::cardmem::ask(Some(if high { 1 << 20 } else { 4 << 30 }));
++            pause(80);
++            let f = crate::cardmem::figures().unwrap();
++            assert_eq!(f.used > f.budget, high);
++            if !high {
++                assert!(f.used < f.target());
++            }
++        };
++        let setup = |room| {
++            assert!(room >= ALIGN && room <= LARGEST);
++            for _ in 0..15 {
++                drop(owned(LARGEST).unwrap());
++            }
++            if room < LARGEST {
++                drop(owned(LARGEST - room).unwrap());
++            }
++            assert_eq!(SLABS.lock().unwrap().now.as_ref().unwrap().next, HEAP - room);
++        };
++        let wait_for = |expected| {
++            let at = Instant::now();
++            while pool() != expected && at.elapsed() < Duration::from_secs(3) {
++                std::thread::sleep(Duration::from_micros(100));
++            }
++            assert_eq!(pool(), expected);
++        };
++        cap(false);
++        let packed = crate::cardmem::pack_copies();
++        let refusal = std::env::var_os("RDNA_REJECT_PACK").is_some();
++        if packed {
++            for _ in 0..4 {
++                drop(crate::copyheaps::buffer(ALIGN, |heap, offset| {
++                    host.owned_title_buffer(ALIGN, Some((heap, offset)))
++                }).unwrap());
++            }
++            if refusal {
++                assert!(crate::copyheaps::buffer(ALIGN, |_, _| None).is_none());
++            }
++        }
++        let [placed, _, refused] = crate::copyheaps::counts();
++        assert_eq!(placed > 0, packed);
++        assert_eq!(refused > 0, refusal && packed);
++        let limit = if packed && !refusal { 4 * ALIGN } else { ALIGN };
++        let base = pool();
++        setup(limit);
++        assert_eq!(COUNTS.live.load(Relaxed), 0);
++        assert_eq!(pool(), base + HEAP);
++        draw();
++        if std::env::var_os("RDNA_TIMED_SWEEP").is_some() {
++            cap(true);
++            let start = Instant::now();
++            for step in 1..=12 {
++                pause(1050);
++                let f = crate::cardmem::figures().unwrap();
++                assert!(f.used > f.budget);
++                let at = Instant::now();
++                draw();
++                let elapsed = at.elapsed().as_micros();
++                wait_for(if expect_trim && step >= 11 { base } else { base + HEAP });
++                let held = pool() - base;
++                eprintln!("rdna_tail_submit {step},{},{},{held},{elapsed}", start.elapsed().as_millis(), f.used);
++                assert_eq!(held, if expect_trim && step >= 11 { 0 } else { HEAP });
++            }
++        }
++        reset();
++
++        // Advance the policy directly between bursts to avoid spending
++        // eleven seconds on each sample. Refill after pressure, or during it.
++        for pass in 0..4 {
++            for recovered in [false, true] {
++                for n in [1, 2, 4, 5, 16] {
++                    let size = ALIGN;
++                    let room = n as u64 * size;
++                    let trimmed = expect_trim && room <= limit;
++                    cap(false);
++                    let baseline = pool();
++                    setup(room);
++                    assert_eq!(pool(), baseline + HEAP);
++                    cap(true);
++                    for _ in 0..10 {
++                        crate::heaps::trim_idle_card_spare();
++                    }
++                    assert_eq!(pool(), baseline + HEAP);
++                    let at = Instant::now();
++                    crate::heaps::trim_idle_card_spare();
++                    let trim = at.elapsed().as_nanos();
++                    wait_for(if trimmed { baseline } else { baseline + HEAP });
++                    let done = at.elapsed().as_nanos();
++                    let idle = pool() - baseline;
++                    if recovered {
++                        cap(false);
++                    }
++                    let mut live = Vec::with_capacity(n);
++                    let at = Instant::now();
++                    for _ in 0..n {
++                        live.push(copy(size));
++                    }
++                    let refill = at.elapsed().as_nanos();
++                    let placed = live.iter().filter(|(_, p)| p.is_some()).count();
++                    assert_eq!(placed, if trimmed && !recovered { 0 } else { n });
++                    let charged = pool();
++                    let at = Instant::now();
++                    drop(live);
++                    let release = at.elapsed().as_nanos();
++                    assert_eq!(COUNTS.live.load(Relaxed), 0);
++                    let end = pool();
++                    eprintln!(
++                        "rdna_tail_burst {pass},{recovered},{n},{size},{placed},{baseline},{idle},{charged},{end},{trim},{done},{refill},{release}"
++                    );
++                    reset();
++                }
++            }
++        }
++        crate::cardmem::ask(None);
++        // SAFETY: query this same device after all the allocations.
++        unsafe { host.device.GetDeviceRemovedReason() }.unwrap();
++    }
++
+     #[test]
+     fn copies_are_placed_one_after_another_on_64_kib() {

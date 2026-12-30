@@ -11,6 +11,7 @@ import sys
 # Explicit names avoid running every ignored test, including unbounded benchmarks.
 # Each adapter check must initialize the host and report the device selected.
 ADAPTER_CHECKS = (
+    "ownedslab::tests::idle_tail_preserves_the_list_buffer_until_completion",
     "rr::raw::tests::a_recorded_list_keeps_its_ray_grid_across_a_resize",
     "rr::convert::tests::conversions_on_one_list_share_the_ring_heap_until_the_list_is_released",
     "poolheap::alias_policy_tests::alias_heap_stays_counted_until_the_last_placed_resource_drops",
@@ -50,6 +51,7 @@ CHECKS = tuple(sorted(ADAPTER_CHECKS + (
 LARGE_HEAP = "heaps::launch_cap_limits_only_speculative_tile_growth"
 DEBUG = "detile_gpu::tests::gpu_matches_cpu_detile_byte_for_byte"
 FLAGS = {
+    "ownedslab::tests::idle_tail_preserves_the_list_buffer_until_completion": ("LARP_COPY_SLAB", "1"),
     "ownedslab::tests::full_owned_slab_follows_the_last_buffer_held_by_a_list": ("LARP_COPY_SLAB", "1"),
     "list::wait_tests::wait32_mask_on_guest_queues": ("LARP_DEFER_LISTS", "0"),
     "host::wait_test_support::sparse_unmap_waits_for_pending_copies": ("LARP_TILES_AFTER_COPIES", "0"),

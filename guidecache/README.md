@@ -68,3 +68,46 @@ try {
 ```
 
 Each batch should report one passing test and 144 `rdna_rr_idle` lines. Pair A and B by device, policy, batch, pass, resolution and case. The first two byte values are the full and remaining pool sizes. Subtract B's remaining bytes from A's to recover `saved_bytes`. The last two columns in each log line are the longest sweep and the next request time.
+
+## Check the full submission path
+
+The separate [submission probe](control/submissions.patch) records and executes 1080p conversions using the standard graphics queue. It samples actual DXGI usage through the existing host sweep. Only this process changes its local budget. The high-pressure phases use a 1 MiB launch cap, leaving Windows and the driver settings alone. The code submits once every 1.05 seconds so the sweep can run. No trimming helper is called by the test.
+
+The [372 observations](submissions.csv) come from 12 fresh processes. They cover the original, `VramNext` and `WithNext`, with both values of `LARP_SWEEP` on both Radeon devices. All sequences started with a 54.8125 MiB output pool. The numbers below are MiB still allocated at the end of each phase. Refilling an output between phases restores the full pool.
+
+| Phase | Samples | Original | Either checkout with 26 |
+|---|---:|---:|---:|
+| Normal DXGI budget, both optional outputs idle | 6 | 54.8125 | 54.8125 |
+| Mask idle, hit distance requested | 6 | 54.8125 | 52.3125 |
+| Refill both, leave both idle under the same cap | 6 | 54.8125 | 50.3125 |
+| Refill both again under the same cap | 6 | 54.8125 | 54.8125 |
+| Restore normal budget below the target | 1 | 54.8125 | 54.8125 |
+| Reapply the cap and leave both idle | 6 | 54.8125 | 47.8125 |
+
+The 24 drops occurred 5,257 to 5,273 ms after the first sample in their phase. The refill before the third phase protects the mask that was already released. Only the hit distance drops then. All twelve final refills succeeded and the pool returned to its original baseline on teardown.
+
+`source` uses `base`, `next` and `all` for the three builds in that order. `dxgi_used_bytes` and `layer_budget_bytes` are readings before submission. `remaining_bytes` is pool accounting after synchronous completion. `submit_us` includes recording, execution and waiting. It measures this synchronous test alone.
+
+Use a separate clean checkout per source and keep the three Cargo targets separate. Apply the [adapter selector](../tools/d3d12-test-adapter.patch) and set `RDNA_TEST_ADAPTER` to an exact DXGI name for a specific device. Set `$has26` to match the checkout and run the [probe](control/submissions.patch) without the timing or full-set modifications. Each command should report one passing test and 31 `rdna_guide_submit` lines.
+
+```powershell
+$has26 = $true  # Set to $false on the original 5564fcd.
+git apply --whitespace=error "$review\guidecache\control\submissions.patch"
+if ($LASTEXITCODE) { throw 'Submission probe failed to apply' }
+$priorTrim = $env:RDNA_EXPECT_TRIM
+$priorSweep = $env:LARP_SWEEP
+$priorLag = $env:LARP_BURY_LAG
+try {
+    $env:RDNA_EXPECT_TRIM = if ($has26) { '1' } else { '0' }
+    $env:LARP_BURY_LAG = '64'
+    foreach ($sweep in '0','1') {
+        $env:LARP_SWEEP = $sweep
+        cargo test --locked -p larp-gpu --lib -- rr::convert::tests::measure_guide_submission_pressure --ignored --exact --nocapture
+        if ($LASTEXITCODE) { throw 'Timed submission test failed' }
+    }
+} finally {
+    $env:RDNA_EXPECT_TRIM = $priorTrim
+    $env:LARP_SWEEP = $priorSweep
+    $env:LARP_BURY_LAG = $priorLag
+}
+```

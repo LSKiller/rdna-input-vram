@@ -1,0 +1,249 @@
+diff --git a/crates/larp-gpu/src/heaps.rs b/crates/larp-gpu/src/heaps.rs
+index 02857f355889f75f4f0c207197ffebdb8e88921f..0b920d3d2417bcaecf414a6167cdc6b973953b3c 100644
+--- a/crates/larp-gpu/src/heaps.rs
++++ b/crates/larp-gpu/src/heaps.rs
+@@ -1039,2 +1039,3 @@ pub(crate) fn trim_idle_card_spare() {
+     let urgent = crate::cardmem::take_urgent_trim();
++    crate::ownedslab::trim_idle_tail(f);
+     let over_budget = urgent || f.used > f.budget;
+diff --git a/crates/larp-gpu/src/ownedslab.rs b/crates/larp-gpu/src/ownedslab.rs
+index 50d25cf6f44be8b1d3492bf22ff443f52f7904c2..520e2cf572427eb4f4c931aa87e89ee8f337f9da 100644
+--- a/crates/larp-gpu/src/ownedslab.rs
++++ b/crates/larp-gpu/src/ownedslab.rs
+@@ -109,2 +109,3 @@ struct Now<H> {
+     next: u64,
++    idle_samples: u8,
+     book: Arc<Book>,
+@@ -159,2 +160,3 @@ impl<H: Clone> Slabs<H> {
+         {
++            n.idle_samples = 0;
+             n.next = end;
+@@ -186,2 +188,3 @@ impl<H: Clone> Slabs<H> {
+             next: end,
++            idle_samples: 0,
+             book,
+@@ -203,2 +206,53 @@ static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs {
+
++// The host checks at most once per second. Eleven over-budget readings
++// allow ten seconds for a later burst to use the remaining space.
++const COLD_SAMPLES: u8 = 11;
++
++fn tail_limit([placed, _, refused]: [u64; 3]) -> u64 {
++    // Do not initialize the copy-packing policy on a sweep. Only allow
++    // more than one aligned placement after packing has worked on this
++    // device without any refusals. Even then, cap it at one small heap.
++    if placed > 0 && refused == 0 { crate::copyheaps::SLAB } else { ALIGN }
++}
++
++impl<H> Slabs<H> {
++    fn take_idle_tail(&mut self, limit: Option<u64>) -> Option<Now<H>> {
++        let n = self.now.as_mut()?;
++        // A live reservation anywhere in the heap keeps its tail available.
++        if limit.is_none_or(|bytes| HEAP - n.next > bytes) || Arc::strong_count(&n.book) != 1 {
++            n.idle_samples = 0;
++            return None;
++        }
++        n.idle_samples += 1;
++        if n.idle_samples < COLD_SAMPLES {
++            return None;
++        }
++        self.now.take()
++    }
++}
++
++/// Release the allocator's last reference to a nearly spent heap only
++/// where pressure already prevents growing the slab pool. Recorded copies
++/// retain the heap through their buffer's private data, even after the
++/// placement guard is gone. Never wait for a placement or call the driver
++/// with the pool locked.
++pub(crate) fn trim_idle_tail(f: crate::cardmem::Figures) {
++    // A racing first allocation can wait for the next sweep.
++    if COUNTS.kept.load(Relaxed) == 0 {
++        return;
++    }
++    let limit = (f.used > f.budget && crate::cardmem::tight_budget())
++        .then(|| tail_limit(crate::copyheaps::counts()));
++    let Ok(mut slabs) = SLABS.try_lock() else { return };
++    let idle = slabs.take_idle_tail(limit);
++    drop(slabs);
++    if let Some(n) = idle {
++        if crate::renderopt::release_held() {
++            crate::host::reap_later(n.heap);
++        } else {
++            drop(n.heap);
++        }
++    }
++}
++
+ /// Whether owned-copy slab placement is enabled (`LARP_COPY_SLAB`, default on).
+@@ -267,2 +321,170 @@ mod tests {
+
++    #[test]
++    fn idle_tail_keeps_large_gaps_and_restarts_after_a_new_copy() {
++        let c = counts();
++        let mut slabs = Slabs { counts: c, now: None };
++        let packed = Some(tail_limit([1, 1, 0]));
++        let separate = Some(tail_limit([0, 0, 0]));
++        assert_eq!(packed, Some(4 * ALIGN));
++        assert_eq!(separate, Some(ALIGN));
++        assert_eq!(tail_limit([0, 1, 1]), ALIGN);
++        assert_eq!(tail_limit([1024, 256, 1]), ALIGN);
++        for _ in 0..15 {
++            drop(slabs.place(LARGEST, || Some(1u32)).unwrap());
++        }
++        for _ in 0..=COLD_SAMPLES {
++            assert!(slabs.take_idle_tail(packed).is_none());
++        }
++        let active = slabs.place(LARGEST - 4 * ALIGN, || unreachable!()).unwrap();
++        for _ in 0..=COLD_SAMPLES {
++            assert!(slabs.take_idle_tail(packed).is_none());
++        }
++        drop(active);
++        for _ in 0..=COLD_SAMPLES {
++            assert!(slabs.take_idle_tail(separate).is_none());
++        }
++        for _ in 1..COLD_SAMPLES {
++            assert!(slabs.take_idle_tail(packed).is_none());
++        }
++        assert!(slabs.take_idle_tail(None).is_none());
++        for _ in 1..COLD_SAMPLES {
++            assert!(slabs.take_idle_tail(packed).is_none());
++        }
++        let (heap, offset, placed) = slabs.place(3 * ALIGN, || unreachable!()).unwrap();
++        assert_eq!((heap, offset), (1, HEAP - 4 * ALIGN));
++        // Even a placement that ends between samples restarts the interval.
++        drop(placed);
++        for _ in 1..COLD_SAMPLES {
++            assert!(slabs.take_idle_tail(separate).is_none());
++        }
++        let detached = slabs.take_idle_tail(separate).unwrap();
++        assert!(slabs.now.is_none());
++        assert_eq!(c.kept.load(Relaxed), HEAP);
++        drop(detached);
++        assert_eq!(c.kept.load(Relaxed), 0);
++        assert!(slabs.take_idle_tail(separate).is_none());
++        assert!(slabs.place_with(1, false, TIGHT_SLACK, || unreachable!()).is_none());
++        assert!(slabs.place(1, || None).is_none());
++        let next = slabs.place(1, || Some(2)).unwrap();
++        assert_eq!((next.0, next.1), (2, 0));
++    }
++
++    #[test]
++    #[ignore = "isolated D3D12 owned-copy heap and gated readback"]
++    fn idle_tail_preserves_the_list_buffer_until_completion() {
++        use crate::cardmem::Figures;
++        use crate::host::wait_test_support::QueueGate;
++        use crate::hostmem::{Place, Pool, now};
++        use std::time::{Duration, Instant};
++        use windows::core::Interface;
++        use windows::Win32::Graphics::Direct3D12::*;
++
++        crate::cardmem::ask(Some(4 << 30));
++        let host = crate::host::host().unwrap();
++        assert!(crate::cardmem::tight_budget());
++        let card = || now().pools[Pool::Copies as usize][Place::Card as usize];
++        let base = card();
++        let mut live = Vec::new();
++        for index in 0..15 {
++            let (heap, offset, placed) = place(LARGEST).expect("a 1 MiB placement");
++            assert_eq!(offset, index * LARGEST);
++            let buffer = host.owned_title_buffer(LARGEST, Some((&heap, offset))).unwrap();
++            assert!(crate::poolheap::hold(&buffer, &heap));
++            live.push((buffer, placed));
++        }
++        let last = LARGEST - ALIGN;
++        let (heap, offset, placed) = place(last).unwrap();
++        let buffer = host.owned_title_buffer(last, Some((&heap, offset))).unwrap();
++        assert!(crate::poolheap::hold(&buffer, &heap));
++        live.push((buffer, placed));
++        drop(heap);
++        let high = Figures { budget: 4 << 30, system: 8 << 30, used: 5 << 30 };
++        let within = Figures { used: high.budget, ..high };
++        for _ in 0..=COLD_SAMPLES {
++            trim_idle_tail(high);
++        }
++        assert_eq!(COUNTS.live.load(Relaxed), HEAP - ALIGN);
++        assert!(SLABS.lock().unwrap().now.is_some());
++
++        let first = &live[0].0;
++        let list = host.new_list().unwrap();
++        let input: Vec<u8> = (0..4096).map(|i| (i * 13 + 19) as u8).collect();
++        let bytes = input.len();
++        let (upload, dst) = host.upload_buffer(Pool::Upload, bytes as u64).unwrap();
++        let back = host.read_back_buffer(Pool::ReadBack, bytes as u64).unwrap();
++        let commands: ID3D12GraphicsCommandList7 = list.list.cast().unwrap();
++        // SAFETY: the upload and readback outlive the fence. The list retains
++        // the placed buffer, and all three cover the 4 KiB copy.
++        unsafe {
++            std::ptr::copy_nonoverlapping(input.as_ptr(), dst, bytes);
++            upload.Unmap(0, None);
++            list.list.CopyBufferRegion(first, 0, &upload, 0, bytes as u64);
++            let transition = D3D12_BUFFER_BARRIER {
++                SyncBefore: D3D12_BARRIER_SYNC_COPY,
++                SyncAfter: D3D12_BARRIER_SYNC_COPY,
++                AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
++                AccessAfter: D3D12_BARRIER_ACCESS_COPY_SOURCE,
++                pResource: std::mem::transmute_copy(first),
++                Offset: 0,
++                Size: u64::MAX,
++            };
++            commands.Barrier(&[D3D12_BARRIER_GROUP {
++                Type: D3D12_BARRIER_TYPE_BUFFER,
++                NumBarriers: 1,
++                Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: &transition },
++            }]);
++            list.list.CopyBufferRegion(&back, 0, first, 0, bytes as u64);
++        }
++        list.keep(first);
++        list.close();
++        let timeout = Duration::from_secs(5);
++        // SAFETY: the live device will signal this fence after the list.
++        let fence: ID3D12Fence = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap() };
++        let gate = QueueGate::new(host, crate::queues::GRAPHICS, timeout);
++        host.run_own(&list.list, &fence, 1, None).unwrap();
++        drop(live);
++        assert_eq!(COUNTS.live.load(Relaxed), 0);
++        let busy = SLABS.lock().unwrap();
++        for _ in 0..=COLD_SAMPLES {
++            trim_idle_tail(high);
++        }
++        assert_eq!(busy.now.as_ref().unwrap().idle_samples, 0);
++        drop(busy);
++        for _ in 0..=COLD_SAMPLES {
++            trim_idle_tail(within);
++        }
++        for _ in 1..COLD_SAMPLES {
++            trim_idle_tail(high);
++        }
++        assert_eq!(COUNTS.kept.load(Relaxed), HEAP);
++        trim_idle_tail(high);
++        assert!(SLABS.lock().unwrap().now.is_none());
++        assert_eq!(COUNTS.kept.load(Relaxed), 0);
++        assert_eq!(card(), base + HEAP);
++        assert!(gate.is_closed());
++        drop(gate);
++        let deadline = Instant::now() + timeout;
++        // SAFETY: wait for the copy and check the device before reading its result.
++        unsafe {
++            while fence.GetCompletedValue() == 0 {
++                assert!(Instant::now() < deadline, "timed out waiting for the readback");
++                std::thread::sleep(Duration::from_millis(1));
++            }
++            host.device.GetDeviceRemovedReason().unwrap();
++            let mut mapped = std::ptr::null_mut();
++            back.Map(0, None, Some(&mut mapped)).unwrap();
++            let out = std::slice::from_raw_parts(mapped.cast::<u8>(), bytes);
++            assert!(out == input.as_slice());
++            back.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
++        }
++        list.release();
++        // An optional worker can still own the allocator's heap reference.
++        let deadline = Instant::now() + timeout;
++        while card() > base && Instant::now() < deadline {
++            std::thread::sleep(Duration::from_millis(1));
++        }
++        assert_eq!(card(), base);
++        crate::cardmem::ask(None);
++    }
++
+     #[test]
