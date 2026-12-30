@@ -1,0 +1,133 @@
+diff --git a/crates/larp-gpu/src/rr/convert.rs b/crates/larp-gpu/src/rr/convert.rs
+index dd80520..1fdbd49 100644
+--- a/crates/larp-gpu/src/rr/convert.rs
++++ b/crates/larp-gpu/src/rr/convert.rs
+@@ -911,3 +911,128 @@ fn refused_guides_live_only_until_their_recorded_conversion_finishes() {
+     assert_eq!(bytes(), base);
+     eprintln!("guide bytes released after a creation refusal: {made}");
+ }
++
++#[cfg(test)]
++#[test]
++#[ignore = "isolated D3D12 readback of synthetic RR guides, no NGX needed"]
++fn compare_converted_guide_bytes_with_and_without_mask() {
++    use crate::barriers::{ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, LAYOUT_SHADER_RESOURCE, WHOLE, around};
++    use crate::hostmem::Pool;
++    use std::time::{Duration, Instant};
++
++    const WIDTH: u32 = 256; // every row, even R8, is 256-byte aligned
++    const HEIGHT: u32 = 63; // dispatch a partial final group
++    const SIZE: [u32; 2] = [WIDTH, HEIGHT];
++    const PIXELS: usize = (WIDTH * HEIGHT) as usize;
++    let host = crate::host::host().unwrap();
++    let list = host.new_list().unwrap();
++    let pool = Pool::RayReconstruction;
++    let copy = |tex: &ID3D12Resource, buffer: &ID3D12Resource, stride: u32, upload: bool| {
++        let access = if upload { ACCESS_COPY_DEST } else { ACCESS_COPY_SOURCE };
++        let [before, after] = around(tex, WHOLE, LAYOUT_SHADER_RESOURCE, access);
++        record_textures(&list.list, &[before]);
++        // SAFETY: single subresource and tightly packed, aligned rows of the matching format.
++        // Both copy locations borrow live resources. Their owners outlive the submission.
++        unsafe {
++            let image = D3D12_TEXTURE_COPY_LOCATION {
++                pResource: std::mem::transmute_copy(tex),
++                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
++                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
++            };
++            let linear = D3D12_TEXTURE_COPY_LOCATION {
++                pResource: std::mem::transmute_copy(buffer),
++                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
++                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
++                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
++                        Offset: 0,
++                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
++                            Format: tex.GetDesc().Format,
++                            Width: WIDTH, Height: HEIGHT, Depth: 1, RowPitch: WIDTH * stride,
++                        },
++                    },
++                },
++            };
++            let (dst, src) = if upload { (&image, &linear) } else { (&linear, &image) };
++            list.list.CopyTextureRegion(dst, 0, 0, 0, src, None);
++        }
++        record_textures(&list.list, &[after]);
++    };
++    let upload = |format, lanes: usize, value: &dyn Fn(usize, usize) -> u16| {
++        let tex = create_texture(&host.device, SIZE, format).unwrap();
++        let data: Vec<u16> = (0..PIXELS * lanes).map(|i| value(i / lanes, i % lanes)).collect();
++        let (from, mapped) = host.upload_buffer(pool, (data.len() * 2) as u64).unwrap();
++        // SAFETY: the upload buffer was mapped for exactly this many bytes.
++        unsafe {
++            std::ptr::copy_nonoverlapping(data.as_ptr().cast::<u8>(), mapped, data.len() * 2);
++            from.Unmap(0, None);
++        }
++        copy(&tex, &from, lanes as u32 * 2, true);
++        list.keep(&from);
++        tex
++    };
++    let textures: [_; 4] = std::array::from_fn(|i| {
++        upload(FORMAT, 4, &|p, c| {
++            if p % 23 == 0 { 0 } else { 0x3000 + ((p * 31 + c * 53 + i * 271) % 3072) as u16 }
++        })
++    });
++    let inputs: [Input<'_>; 4] = std::array::from_fn(|i| Input { texture: &textures[i], view_format: 0 });
++    let hit = upload(HIT_FORMAT, 1, &|p, _| 0x3c00 + (p % 1024) as u16);
++    // Linear RGB of 1, 8, 16, +infinity, NaN and -1 in half precision.
++    let color = upload(FORMAT, 4, &|p, _| [0x3c00, 0x4800, 0x4c00, 0x7c00, 0x7e00, 0xbc00][p % 6]);
++    let kinds = Kinds::of(&Map::parse(super::BUILT_IN).unwrap());
++    let read = |tex: &ID3D12Resource, stride: u32| {
++        let size = PIXELS * stride as usize;
++        let buffer = host.read_back_buffer(pool, size as u64).unwrap();
++        copy(tex, &buffer, stride, false);
++        (buffer, size)
++    };
++    let run = |source: Option<&ID3D12Resource>| {
++        let out = record(&list, SIZE, kinds, &inputs, Some(&hit), source, None).unwrap();
++        let guides = [read(&out.albedo, 8), read(&out.specular, 8), read(&out.normals, 8), read(out.hit.as_ref().unwrap(), 2)];
++        let mask = out.reactive.as_ref().map(|t| read(t, 1));
++        // Force new targets each time so stale output cannot make a comparison pass.
++        release_targets();
++        (guides, mask)
++    };
++    let (old, old_mask) = run(Some(&color));
++    let (supplied, unused) = run(super::reactive_source(Some(&color), true));
++    let (fallback, new_mask) = run(super::reactive_source(Some(&color), false));
++    assert!(unused.is_none());
++    list.close();
++    // SAFETY: signal after executing the three passes and their copies.
++    let fence: ID3D12Fence = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap() };
++    host.run_own(&list.list, &fence, 1, None).unwrap();
++    let deadline = Instant::now() + Duration::from_secs(8);
++    // SAFETY: the fence and device remain live until all readbacks finish.
++    while unsafe { fence.GetCompletedValue() } == 0 {
++        assert!(Instant::now() < deadline, "timed out waiting for RR readback");
++        std::thread::sleep(Duration::from_millis(1));
++    }
++    // SAFETY: the live device completed the fence.
++    unsafe { host.device.GetDeviceRemovedReason() }.unwrap();
++    let bytes = |(buf, size): (ID3D12Resource, usize)| {
++        let mut mapped = std::ptr::null_mut();
++        // SAFETY: the fence completed, and this readback has exactly size bytes.
++        unsafe {
++            buf.Map(0, None, Some(&mut mapped)).unwrap();
++            let data = std::slice::from_raw_parts(mapped.cast::<u8>(), size).to_vec();
++            buf.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
++            data
++        }
++    };
++    let mut total = 0;
++    for (i, ((a, b), c)) in old.into_iter().zip(supplied).zip(fallback).enumerate() {
++        let (a, b, c) = (bytes(a), bytes(b), bytes(c));
++        assert!(a.chunks_exact(2).any(|p| p != &a[..2]), "guide {i} is flat");
++        assert!(a == b && a == c, "guide {i} changed");
++        total += a.len();
++    }
++    let mask = bytes(old_mask.unwrap());
++    assert!(mask == bytes(new_mask.unwrap()), "synthesized mask changed");
++    for (i, &v) in mask.iter().enumerate() {
++        let expected = [0u8, 72, 217, 0, 0, 0][i % 6];
++        assert!(v.abs_diff(expected) <= 1, "unexpected mask at {i}: {v}");
++    }
++    list.release();
++    eprintln!("matched {total} guide bytes twice and {} fallback bytes", mask.len());
++}

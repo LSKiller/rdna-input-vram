@@ -18,6 +18,8 @@ A separate integration run merged the published branches for #66, #65 and #64 (t
 
 [Experiments 17 and 18](buffers/README.md) cover Frame Warp output lifetime and packing small GPU buffers. A [40-pair D3D12 comparison](buffers/packing.csv) shows both peak reductions and cases with higher retained memory after a partial release. The patch for each experiment applies directly to the base revision.
 
+[Experiments 19 and 20](reconstruction/README.md) address refused Ray Reconstruction requests and redundant fallback masks. The tests include a gated queue and byte comparisons with synthetic shader inputs. A live NVIDIA run is still needed.
+
 Use the [local CSV reader](TESTING.md#compare-logs-without-sharing-raw-data) to compare the layer's accounting with Windows local and shared memory on a real run. It reads both summary lines and the more frequent host device reports.
 
 ## Initial review

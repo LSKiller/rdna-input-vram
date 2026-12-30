@@ -1,0 +1,235 @@
+From 1ed970f019cb617ef879fc02c11c86447b07b9fc Mon Sep 17 00:00:00 2001
+From: LSKiller <222467431+LSKiller@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 13:10:47 +0100
+Subject: [PATCH 19] Skip conversion for a refused Ray Reconstruction request
+
+Check the exact cached NGX creation request before preparing guides. Preserve the existing retry decision on contention and request changes. Remove only matching cached targets on a refusal. A gated D3D12 test verifies that the recorded list owns its textures until completion.
+---
+ crates/larp-gpu/src/dlss.rs       | 43 +++++++++++++++++++--
+ crates/larp-gpu/src/rr.rs         | 25 +++++++++----
+ crates/larp-gpu/src/rr/convert.rs | 62 +++++++++++++++++++++++++++++++
+ 3 files changed, 120 insertions(+), 10 deletions(-)
+
+diff --git a/crates/larp-gpu/src/dlss.rs b/crates/larp-gpu/src/dlss.rs
+index 52b6a8e..3636883 100644
+--- a/crates/larp-gpu/src/dlss.rs
++++ b/crates/larp-gpu/src/dlss.rs
+@@ -1349,6 +1349,12 @@ struct FeatureSlot {
+     refused: Option<FeatureRequest>,
+ }
+ 
++/// Avoid gathering and converting guides for a creation that ensure_feature
++/// already refused. On contention the existing check remains authoritative.
++fn refused_creation(slot: &Mutex<FeatureSlot>, request: FeatureRequest) -> bool {
++    slot.try_lock().is_ok_and(|s| s.feature.is_none() && s.refused == Some(request))
++}
++
+ fn ensure_feature(
+     ngx: &Ngx,
+     ctx: &Context,
+@@ -1712,8 +1718,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
+             r.as_raw()
+         });
+ 
+-        if let Some(guides) = crate::rr::gather(list, render, ctx.flags, color_res.as_ref()) {
+-            let request = FeatureRequest { packed: Some(guides.packed), ..request };
++        let rr_request = |packed| FeatureRequest { packed: Some(packed), ..request };
++        let refused = |packed| refused_creation(&ctx.rr_feature, rr_request(packed));
++        if let Some(guides) = crate::rr::gather(list, render, ctx.flags, color_res.as_ref(), refused) {
++            let request = rr_request(guides.packed);
+             let (feature, made) = ensure_feature(ngx, ctx, &ctx.rr_feature, raw, render, request);
+             if let Some(feature) = feature {
+                 crate::cardzones::own(list, "layer: DLSS Ray Reconstruction");
+@@ -1773,7 +1781,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
+                 if made || guides.converted {
+                     state.after_foreign(list);
+                 }
+-                crate::rr::creation_failed();
++                crate::rr::creation_failed(guides.converted.then_some(&guides.albedo));
+             }
+         }
+ 
+@@ -1901,6 +1909,35 @@ pub(crate) fn report(frames: f64) {
+ mod tests {
+     use super::{perf_quality, sanitize_pre_exposure};
+ 
++    #[test]
++    fn skip_guide_work_only_for_the_exact_refused_creation() {
++        use super::{FeatureRequest, FeatureSlot, refused_creation};
++        let request = FeatureRequest {
++            render: [1920, 1080],
++            output: [3840, 2160],
++            auto_exposure: true,
++            packed: Some(true),
++        };
++        let slot = std::sync::Mutex::new(FeatureSlot::default());
++        assert!(!refused_creation(&slot, request));
++        slot.lock().unwrap().refused = Some(request);
++        assert!(refused_creation(&slot, request));
++        for next in [
++            FeatureRequest { render: [1280, 720], ..request },
++            FeatureRequest { output: [2560, 1440], ..request },
++            FeatureRequest { auto_exposure: false, ..request },
++            FeatureRequest { packed: Some(false), ..request },
++            FeatureRequest { packed: None, ..request },
++        ] {
++            assert!(!refused_creation(&slot, next));
++        }
++        let mut busy = slot.lock().unwrap();
++        assert!(!refused_creation(&slot, request));
++        busy.refused = None;
++        drop(busy);
++        assert!(!refused_creation(&slot, request));
++    }
++
+     #[test]
+     fn sr_prewarm_respects_budget_and_available_room() {
+         assert!(!super::prewarm_room(8 << 30, 1 << 30));
+diff --git a/crates/larp-gpu/src/rr.rs b/crates/larp-gpu/src/rr.rs
+index 041ee98..4057b3b 100644
+--- a/crates/larp-gpu/src/rr.rs
++++ b/crates/larp-gpu/src/rr.rs
+@@ -426,8 +426,13 @@ pub(crate) fn eval_succeeded() {
+     USED.fetch_add(1, Relaxed);
+ }
+ 
+-pub(crate) fn creation_failed() {
+-    let _ = fallback("NGX could not create the Ray Reconstruction feature");
++const CREATION_FAILED: &str = "NGX could not create the Ray Reconstruction feature";
++
++pub(crate) fn creation_failed(converted_albedo: Option<&ID3D12Resource>) {
++    if let Some(albedo) = converted_albedo {
++        convert::discard_refused(albedo);
++    }
++    let _ = fallback(CREATION_FAILED);
+ }
+ 
+ pub(crate) fn release_guides() {
+@@ -500,6 +505,7 @@ pub(crate) fn gather(
+     render: [u32; 2],
+     flags: u32,
+     color: Option<&ID3D12Resource>,
++    refused: impl FnOnce(bool) -> bool,
+ ) -> Option<Guides> {
+     if !ready() {
+         return None;
+@@ -512,6 +518,11 @@ pub(crate) fn gather(
+     if flags & FFX_HDR == 0 {
+         return fallback("colour input is not HDR");
+     }
++    let converted = map.converts();
++    let packed = converted || map.roughness == Roughness::Packed;
++    if refused(packed) {
++        return fallback(CREATION_FAILED);
++    }
+     let now = crate::queue::presented() + 1;
+     let bound = if let Some(bound) = gbuffer::latest_for(render) {
+         bound
+@@ -543,7 +554,7 @@ pub(crate) fn gather(
+         prepared_texture(list, addr, name, &mut held, render)
+     };
+     let view = view();
+-    if map.converts() {
++    if converted {
+         let mut cache: Vec<(usize, ID3D12Resource)> = Vec::new();
+         let mut get_slot = |slot: usize, name: &str| -> Result<ID3D12Resource, String> {
+             if let Some((_, t)) = cache.iter().find(|(s, _)| *s == slot) {
+@@ -596,8 +607,8 @@ pub(crate) fn gather(
+             hit,
+             reactive,
+             specular_mv,
+-            packed: true,
+-            converted: true,
++            packed,
++            converted,
+             view,
+             _held: held,
+         });
+@@ -635,8 +646,8 @@ pub(crate) fn gather(
+         hit,
+         reactive: None,
+         specular_mv,
+-        packed: map.roughness == Roughness::Packed,
+-        converted: false,
++        packed,
++        converted,
+         view,
+         _held: held,
+     })
+diff --git a/crates/larp-gpu/src/rr/convert.rs b/crates/larp-gpu/src/rr/convert.rs
+index 6421e64..0d90f45 100644
+--- a/crates/larp-gpu/src/rr/convert.rs
++++ b/crates/larp-gpu/src/rr/convert.rs
+@@ -422,6 +422,14 @@ struct HeldTargets(Option<Targets<ID3D12Resource>>);
+ unsafe impl Send for HeldTargets {}
+ static TARGETS: Mutex<HeldTargets> = Mutex::new(HeldTargets(None));
+ 
++/// A failed creation has already recorded a conversion. Its list keeps
++/// the guides through completion. Do not remove a newer set of targets.
++pub(super) fn discard_refused(albedo: &ID3D12Resource) {
++    let old = TARGETS.lock().unwrap_or_else(|e| e.into_inner()).0
++        .take_if(|targets| &targets.guides[0] == albedo);
++    drop(old);
++}
++
+ pub(super) fn release_targets() {
+     let targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner()).0.take();
+     drop(targets);
+@@ -802,3 +810,57 @@ mod tests {
+         assert_ne!(third.hit, first.hit);
+     }
+ }
++
++#[cfg(test)]
++#[test]
++#[ignore = "requires an isolated D3D12 graphics queue for converted guide lifetime"]
++fn refused_guides_live_only_until_their_recorded_conversion_finishes() {
++    use crate::host::wait_test_support::QueueGate;
++    use crate::hostmem::{Place, Pool, now};
++    use std::time::{Duration, Instant};
++
++    let host = crate::host::host().unwrap();
++    let size = [1920, 1080];
++    let textures: Vec<_> = (0..4).map(|_| create_texture(&host.device, size, FORMAT).unwrap()).collect();
++    let hit = create_texture(&host.device, size, HIT_FORMAT).unwrap();
++    let inputs: [Input<'_>; 4] = std::array::from_fn(|i| Input { texture: &textures[i], view_format: 0 });
++    let kinds = Kinds::of(&Map::parse(super::BUILT_IN).unwrap());
++    let bytes = || now().pools[Pool::RayReconstruction as usize][Place::Card as usize];
++    let base = bytes();
++    let list = host.new_list().unwrap();
++    let out = record(&list, size, kinds, &inputs, Some(&hit), Some(&textures[0]), None).unwrap();
++    let made = bytes() - base;
++    assert!(made > 0);
++    assert!(list.kept_for_test(&out.albedo));
++    assert!(list.kept_for_test(out.reactive.as_ref().unwrap()));
++    assert!(list.kept_for_test(out.hit.as_ref().unwrap()));
++    list.close();
++    let timeout = Duration::from_secs(5);
++    // SAFETY: the queue signals this fence after the list. All inputs are
++    // held by this test through completion and all the outputs by the list.
++    let fence: ID3D12Fence = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap() };
++    let gate = QueueGate::new(host, crate::queues::GRAPHICS, timeout);
++    host.run_own(&list.list, &fence, 1, None).unwrap();
++    // Model a refusal after conversion. No NGX runtime is required.
++    super::creation_failed(Some(&out.albedo));
++    assert!(TARGETS.lock().unwrap().0.is_none());
++    let next = targets(&host.device, [64, 32], [false, false]).unwrap();
++    discard_refused(&out.albedo);
++    assert_eq!(TARGETS.lock().unwrap().0.as_ref().unwrap().guides[0], next.albedo);
++    discard_refused(&next.albedo);
++    drop((next, out));
++    assert_eq!(bytes(), base + made);
++    assert!(gate.is_closed());
++    drop(gate);
++    let deadline = Instant::now() + timeout;
++    // SAFETY: the fence and the device stay alive for the test.
++    while unsafe { fence.GetCompletedValue() } == 0 {
++        assert!(Instant::now() < deadline, "guide conversion did not finish");
++        std::thread::sleep(Duration::from_millis(1));
++    }
++    // SAFETY: query the live device after completion.
++    unsafe { host.device.GetDeviceRemovedReason() }.unwrap();
++    list.release();
++    assert_eq!(bytes(), base);
++    eprintln!("guide bytes released after a creation refusal: {made}");
++}

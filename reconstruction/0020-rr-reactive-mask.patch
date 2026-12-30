@@ -1,0 +1,117 @@
+From bc1403dff168e58418122f571d8db3cc01ef9b58 Mon Sep 17 00:00:00 2001
+From: LSKiller <222467431+LSKiller@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 13:12:49 +0100
+Subject: [PATCH 20] Build the RR fallback mask only without a usable title
+ mask
+
+Use the mapped mask decision before guide conversion. Keep the primary colour input for evaluation and let conversion allocate an R8 fallback on the first frame that needs it. Cover loss, return and reuse of the fallback with real D3D12 resources.
+---
+ crates/larp-gpu/src/dlss.rs       |  3 +-
+ crates/larp-gpu/src/rr.rs         | 10 +++++--
+ crates/larp-gpu/src/rr/convert.rs | 47 +++++++++++++++++++++++++++++++
+ 3 files changed, 57 insertions(+), 3 deletions(-)
+
+diff --git a/crates/larp-gpu/src/dlss.rs b/crates/larp-gpu/src/dlss.rs
+index 3636883..f2c220c 100644
+--- a/crates/larp-gpu/src/dlss.rs
++++ b/crates/larp-gpu/src/dlss.rs
+@@ -1720,7 +1720,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
+ 
+         let rr_request = |packed| FeatureRequest { packed: Some(packed), ..request };
+         let refused = |packed| refused_creation(&ctx.rr_feature, rr_request(packed));
+-        if let Some(guides) = crate::rr::gather(list, render, ctx.flags, color_res.as_ref(), refused) {
++        let mask_source = crate::rr::reactive_source(color_res.as_ref(), reactive.is_some());
++        if let Some(guides) = crate::rr::gather(list, render, ctx.flags, mask_source, refused) {
+             let request = rr_request(guides.packed);
+             let (feature, made) = ensure_feature(ngx, ctx, &ctx.rr_feature, raw, render, request);
+             if let Some(feature) = feature {
+diff --git a/crates/larp-gpu/src/rr.rs b/crates/larp-gpu/src/rr.rs
+index 4057b3b..575bf5b 100644
+--- a/crates/larp-gpu/src/rr.rs
++++ b/crates/larp-gpu/src/rr.rs
+@@ -500,11 +500,17 @@ fn prepared_texture(
+     Ok(tex.clone())
+ }
+ 
++/// The conversion samples colour only to synthesize a missing mask. Decide
++/// after mapping the title input, which can fail even for a non-null resource.
++pub(crate) fn reactive_source(color: Option<&ID3D12Resource>, mapped_mask: bool) -> Option<&ID3D12Resource> {
++    color.filter(|_| !mapped_mask)
++}
++
+ pub(crate) fn gather(
+     list: &HostList,
+     render: [u32; 2],
+     flags: u32,
+-    color: Option<&ID3D12Resource>,
++    mask_source: Option<&ID3D12Resource>,
+     refused: impl FnOnce(bool) -> bool,
+ ) -> Option<Guides> {
+     if !ready() {
+@@ -593,7 +599,7 @@ pub(crate) fn gather(
+             .specular_motion
+             .and_then(|slot| slot_tex(slot, "specular motion vectors").ok())
+             .filter(|t| matches!(unsafe { t.GetDesc() }.Format.0, 16 | 34));
+-        let made = match convert::record(list, render, convert::Kinds::of(map), &inputs, hit_tex.as_ref(), color, view) {
++        let made = match convert::record(list, render, convert::Kinds::of(map), &inputs, hit_tex.as_ref(), mask_source, view) {
+             Ok(m) => m,
+             Err(why) => return fallback(&why),
+         };
+diff --git a/crates/larp-gpu/src/rr/convert.rs b/crates/larp-gpu/src/rr/convert.rs
+index 0d90f45..dd80520 100644
+--- a/crates/larp-gpu/src/rr/convert.rs
++++ b/crates/larp-gpu/src/rr/convert.rs
+@@ -763,6 +763,53 @@ mod tests {
+         release_targets();
+     }
+ 
++    #[test]
++    #[ignore = "requires an isolated D3D12 process to measure reactive mask memory"]
++    fn title_mask_skips_fallback_until_the_input_is_unavailable() {
++        use crate::hostmem::{Place, Pool, now};
++        let host = crate::host::host().unwrap();
++        let size = [1920, 1080];
++        let textures: Vec<_> = (0..4).map(|_| create_texture(&host.device, size, FORMAT).unwrap()).collect();
++        let title_mask = create_texture(&host.device, size, Guide::Reactive.format()).unwrap();
++        let inputs: [Input<'_>; 4] = std::array::from_fn(|i| Input { texture: &textures[i], view_format: 0 });
++        let kinds = Kinds::of(&Map::parse(super::super::BUILT_IN).unwrap());
++        let bytes = || now().pools[Pool::RayReconstruction as usize][Place::Card as usize];
++        let base = bytes();
++        let list = host.new_list().unwrap();
++        let color = Some(&textures[0]);
++        let convert = |mask: Option<&ID3D12Resource>| {
++            let source = super::super::reactive_source(color, mask.is_some());
++            record(&list, size, kinds, &inputs, None, source, None).unwrap()
++        };
++        let supplied = convert(Some(&title_mask));
++        assert!(supplied.reactive.is_none());
++        assert!(TARGETS.lock().unwrap().0.as_ref().unwrap().reactive.is_none());
++        let required = bytes() - base;
++        assert!(required > 0);
++
++        let missing = convert(None);
++        assert_eq!(missing.albedo, supplied.albedo);
++        let fallback = missing.reactive.as_ref().unwrap();
++        assert_ne!(fallback, &title_mask);
++        assert!(list.kept_for_test(fallback));
++        // SAFETY: this live device owns the texture held by the list.
++        let mask_bytes = unsafe { host.device.GetResourceAllocationInfo(0, &[fallback.GetDesc()]).SizeInBytes };
++        assert!(mask_bytes > 0);
++        assert_eq!(bytes(), base + required + mask_bytes);
++        let back = convert(Some(&title_mask));
++        assert!(back.reactive.is_none());
++        // A temporary return of the title mask must not churn the old fallback.
++        let again = convert(None);
++        assert_eq!(again.reactive.as_ref(), Some(fallback));
++        assert_eq!(bytes(), base + required + mask_bytes);
++        eprintln!("guide bytes with title mask: {required}, fallback on demand: {mask_bytes}");
++        list.close();
++        list.release();
++        drop((supplied, missing, back, again));
++        release_targets();
++        assert_eq!(bytes(), base);
++    }
++
+     fn fill_counted(
+         held: &mut Option<Targets<(Guide, u32)>>,
+         size: [u32; 2],

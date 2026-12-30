@@ -1,0 +1,43 @@
+diff --git a/crates/larp-gpu/src/rr/convert.rs b/crates/larp-gpu/src/rr/convert.rs
+index 0d90f45..8fe95c1 100644
+--- a/crates/larp-gpu/src/rr/convert.rs
++++ b/crates/larp-gpu/src/rr/convert.rs
+@@ -763,6 +763,38 @@ mod tests {
+         release_targets();
+     }
+ 
++    #[test]
++    #[ignore = "requires an isolated D3D12 process to measure reactive mask memory"]
++    fn control_title_mask_is_preferred_after_allocating_a_fallback() {
++        use crate::hostmem::{Place, Pool, now};
++        let host = crate::host::host().unwrap();
++        let size = [1920, 1080];
++        let textures: Vec<_> = (0..4).map(|_| create_texture(&host.device, size, FORMAT).unwrap()).collect();
++        let title_mask = create_texture(&host.device, size, Guide::Reactive.format()).unwrap();
++        let inputs: [Input<'_>; 4] = std::array::from_fn(|i| Input { texture: &textures[i], view_format: 0 });
++        let kinds = Kinds::of(&Map::parse(super::super::BUILT_IN).unwrap());
++        let bytes = || now().pools[Pool::RayReconstruction as usize][Place::Card as usize];
++        let base = bytes();
++        let list = host.new_list().unwrap();
++        let color = Some(&textures[0]);
++        // Model the original dispatch after mapping a usable title mask.
++        let title = Some(&title_mask);
++        let guides = record(&list, size, kinds, &inputs, None, color, None).unwrap();
++        let fallback = guides.reactive.as_ref().unwrap();
++        assert_ne!(&title_mask, fallback);
++        assert_eq!(title.or(guides.reactive.as_ref()), Some(&title_mask));
++        // SAFETY: the live device owns this committed texture.
++        let mask_bytes = unsafe { host.device.GetResourceAllocationInfo(0, &[fallback.GetDesc()]).SizeInBytes };
++        let made = bytes() - base;
++        assert!(made > mask_bytes && mask_bytes > 0);
++        eprintln!("guide bytes with title mask: {made}, unused fallback: {mask_bytes}");
++        list.close();
++        list.release();
++        drop(guides);
++        release_targets();
++        assert_eq!(bytes(), base);
++    }
++
+     fn fill_counted(
+         held: &mut Option<Targets<(Guide, u32)>>,
+         size: [u32; 2],

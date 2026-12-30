@@ -1,0 +1,36 @@
+diff --git a/crates/larp-gpu/src/rr/convert.rs b/crates/larp-gpu/src/rr/convert.rs
+index 6421e64bba56f34754646b45ea489d6982b4895d..10beda17a643e1353b3fd08376f5dbbccdbf5545 100644
+--- a/crates/larp-gpu/src/rr/convert.rs
++++ b/crates/larp-gpu/src/rr/convert.rs
+@@ -802,3 +802,31 @@ mod tests {
+         assert_ne!(third.hit, first.hit);
+     }
+ }
++
++#[cfg(test)]
++#[test]
++#[ignore = "requires an isolated D3D12 process for guide retention"]
++fn control_creation_refusal_keeps_converted_guides() {
++    use crate::hostmem::{Place, Pool, now};
++    let host = crate::host::host().unwrap();
++    let size = [1920, 1080];
++    let textures: Vec<_> = (0..4).map(|_| create_texture(&host.device, size, FORMAT).unwrap()).collect();
++    let hit = create_texture(&host.device, size, HIT_FORMAT).unwrap();
++    let inputs: [Input<'_>; 4] = std::array::from_fn(|i| Input { texture: &textures[i], view_format: 0 });
++    let kinds = Kinds::of(&Map::parse(super::BUILT_IN).unwrap());
++    let bytes = || now().pools[Pool::RayReconstruction as usize][Place::Card as usize];
++    let base = bytes();
++    let list = host.new_list().unwrap();
++    let outputs = record(&list, size, kinds, &inputs, Some(&hit), Some(&textures[0]), None).unwrap();
++    let made = bytes() - base;
++    assert!(made > 0);
++    // Model the reply after gathering, without calling NGX.
++    super::creation_failed();
++    drop(outputs);
++    list.close();
++    list.release();
++    assert_eq!(bytes(), base + made);
++    eprintln!("guide bytes after a creation refusal: {made}");
++    release_targets();
++    assert_eq!(bytes(), base);
++}
