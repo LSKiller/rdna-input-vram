@@ -59,6 +59,37 @@ try {
 
 Expect 36 lines beginning with `trim_cost,`. The remaining fields match the CSV, with timings in nanoseconds.
 
+### Optional comparison for large tables
+
+The [free-range patch](coalesce-free-runs.patch) reduces work inside the ray tracing allocator. When a returned range touches a free run on its left, the allocator can extend that entry in place. It still folds in any right neighbor. The rules for first-fit placement, buffer ownership and deferred retirement stay the same. The patch is available separately. It is absent from the three PRs and from the test branch's runtime code.
+
+A [paired comparison](coalescing.csv) used the same six cases as the sweep test above. Build A was `fb4334231d` with the timing probe. Build B added the allocator change. The three pairs ran in AB, BA, AB order, with six passes per process. All 108 matched rows had the same byte counts after the sweep. The table shows CPU time inside the sweep for the cases where it dropped the last reference. Each median covers 18 observations per variant.
+
+| Leases | A median (µs) | B median (µs) | A maximum (µs) | B maximum (µs) |
+|---:|---:|---:|---:|---:|
+| 8 | 12.6 | 12.1 | 36.9 | 34.2 |
+| 512 | 62.7 | 56.05 | 69.6 | 63.4 |
+| 4,096 | 383.45 | 332.2 | 455.5 | 381.4 |
+| 32,768 | 2,471.1 | 2,225 | 2,643.7 | 2,403 |
+
+For 32,768 leases, B finished sooner in 17 of 18 paired observations. When each lease still had another owner, the median changed from 213.50 to 215.05 µs. Timing varies between runs. Compare A and B within this series. The earlier six-pass sample is separate. This experiment provides no evidence of extra VRAM savings or improved frame rates.
+
+The new unit test covers all 1,793 valid contiguous returns across every free-slot pattern in an eight-slot model. A separate comparison of the two free lists matched all first-fit results and free ranges across 524,288 mixed operations with 64 seeds.
+
+On upstream `5564fcd` with this patch alone, all 897 enabled GPU library tests and 13 isolated GPU checks passed. The source tree was `4c683d21c3ae5750af67550e0587df9d1b296e2a`. The same patch on the combined source (`fb4334231d`) produced tree `48ea5c9c35e8d01b31c1cedcb00bd95d7297789d` and passed 1,897 enabled workspace tests plus 29 isolated GPU checks.
+
+To reproduce, run the [sweep check](#sweep-cost) on a clean source checkout first. In that checkout, apply the optional patch and run its test. Use a separate target directory for each worktree.
+
+```powershell
+$extra = (Resolve-Path ..\rdna-input-vram\raytracing\coalesce-free-runs.patch).Path
+git apply --whitespace=error $extra
+if ($LASTEXITCODE) { throw 'Allocator patch failed to apply' }
+cargo test --locked -p larp-gpu --lib --target-dir target -- rt::slab_tests::returning_any_allocated_range_preserves_the_other_free_runs --exact
+if ($LASTEXITCODE) { throw 'Allocator test failed' }
+```
+
+Repeat the sweep check with the optional patch in place, then use `git apply -R $extra` to remove it. Only compare timings when both builds report one passing timing test and 36 measurements. The timing probe needs patch 23. The allocator patch also applies to upstream on its own.
+
 ## Verification
 
 The standalone tree `86f0910cf6417196d70fd952cb5e952614da70e1` passed 897 GPU and 49 overlay library tests, plus the isolated list ownership check. The [combined checkout](../README.md#reproduce-a-review) with `-Set RayTracing` produced `0bec5b24c71f764ea06a88ef7a095aeaa8802bd0`. All 1,896 enabled workspace tests passed. The 54 opt-in tests are outside that count. Another 29 selected GPU tests passed in separate processes.

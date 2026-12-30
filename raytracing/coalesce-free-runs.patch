@@ -1,0 +1,68 @@
+diff --git a/crates/larp-gpu/src/rt.rs b/crates/larp-gpu/src/rt.rs
+index 9a34b0d..99f4f84 100644
+--- a/crates/larp-gpu/src/rt.rs
++++ b/crates/larp-gpu/src/rt.rs
+@@ -515,18 +515,14 @@ impl Runs {
+
+     /// `len` bytes at `at` free again, joined with the free runs beside them.
+     fn give(&mut self, at: u64, len: u64) {
+-        let (mut from, mut n) = (at, len);
+-        if let Some((&before, &l)) = self.0.range(..at).next_back()
+-            && before + l == at
++        let n = len + self.0.remove(&(at + len)).unwrap_or(0);
++        if let Some((&before, previous)) = self.0.range_mut(..at).next_back()
++            && before + *previous == at
+         {
+-            self.0.remove(&before);
+-            from = before;
+-            n += l;
+-        }
+-        if let Some(l) = self.0.remove(&(at + len)) {
+-            n += l;
++            *previous += n;
++        } else {
++            self.0.insert(at, n);
+         }
+-        self.0.insert(from, n);
+     }
+ }
+
+@@ -4339,6 +4335,38 @@ mod slab_tests {
+         }
+     }
+
++    #[test]
++    fn returning_any_allocated_range_preserves_the_other_free_runs() {
++        // Model eight 256-byte slots. A set bit marks a free slot.
++        fn free_runs(mask: u32) -> BTreeMap<u64, u64> {
++            let mut runs = BTreeMap::new();
++            let mut start = 0;
++            for end in 0..=8 {
++                if mask & (1 << end) == 0 {
++                    if start < end {
++                        runs.insert(start * 256, (end - start) * 256);
++                    }
++                    start = end + 1;
++                }
++            }
++            runs
++        }
++
++        for mask in 0..256 {
++            let before = free_runs(mask);
++            for start in 0..8 {
++                for len in 1..=8 - start {
++                    let returned = ((1u32 << len) - 1) << start;
++                    if mask & returned == 0 {
++                        let mut runs = Runs(before.clone());
++                        runs.give(start * 256, len * 256);
++                        assert_eq!(runs.0, free_runs(mask | returned), "{mask:08b} + {returned:08b}");
++                    }
++                }
++            }
++        }
++    }
++
+     #[test]
+     fn runs_say_whether_a_range_fits_before_taking_it() {
+         let mut runs = Runs::new(1024);
