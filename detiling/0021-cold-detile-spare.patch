@@ -1,0 +1,241 @@
+From 83e073fef06e7d408522c01b215dd511bfd976b7 Mon Sep 17 00:00:00 2001
+From: LSKiller <222467431+LSKiller@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 13:25:03 +0100
+Subject: [PATCH 21] Trim only the idle detiling spare under VRAM pressure
+
+Keep one 8 MiB buffer warm. Start aging the spare on an over-budget or urgent paging sweep, reset on reuse and release it outside the lock only after a full idle interval. Avoid another eviction until memory usage falls below the lower target. Keep every busy or submitted arena alive and leave the existing CPU fallback in place.
+---
+ crates/larp-gpu/src/detile_gpu.rs | 147 +++++++++++++++++++++++++++++-
+ crates/larp-gpu/src/heaps.rs      |  13 ++-
+ 2 files changed, 156 insertions(+), 4 deletions(-)
+
+diff --git a/crates/larp-gpu/src/detile_gpu.rs b/crates/larp-gpu/src/detile_gpu.rs
+index 3080241..51d248a 100644
+--- a/crates/larp-gpu/src/detile_gpu.rs
++++ b/crates/larp-gpu/src/detile_gpu.rs
+@@ -60,6 +60,8 @@ const SCRATCH_ARENAS: usize = 2;
+ struct ScratchPool<T> {
+     arenas: Vec<Arc<Scratch<T>>>,
+     creating: bool,
++    spare_idle_since: Option<u64>,
++    spare_trimmed: bool,
+ }
+ 
+ impl<T> ScratchPool<T> {
+@@ -67,12 +69,56 @@ impl<T> ScratchPool<T> {
+         Self {
+             arenas: Vec::new(),
+             creating: false,
++            spare_idle_since: None,
++            spare_trimmed: false,
+         }
+     }
+ }
+ 
+ static SCRATCH: Mutex<ScratchPool<ID3D12Resource>> = Mutex::new(ScratchPool::new());
+ 
++/// Only pressure sweeps start the spare's idle clock. A worker holding
++/// a reservation can extend the arena's life, but only the pool lock can
++/// give out a new reservation. Always leave the first buffer warm.
++fn take_spare<T>(pool: &Mutex<ScratchPool<T>>, now: u64, idle_ms: u64) -> Option<Arc<Scratch<T>>> {
++    let mut pool = pool.try_lock().ok()?;
++    if pool.spare_trimmed {
++        return None;
++    }
++    if pool.creating || pool.arenas.len() < 2 || Arc::strong_count(pool.arenas.last()?) != 1 {
++        pool.spare_idle_since = None;
++        return None;
++    }
++    let since = *pool.spare_idle_since.get_or_insert(now);
++    if now.saturating_sub(since) < idle_ms {
++        return None;
++    }
++    pool.spare_idle_since = None;
++    pool.spare_trimmed = true;
++    pool.arenas.pop()
++}
++
++/// A normal reading cancels aging. If the driver had to recreate the
++/// spare, do not retire it again until usage falls below the layer's
++/// lower target. Crossing the budget by one buffer is not recovery.
++fn within_budget<T>(pool: &Mutex<ScratchPool<T>>, below_target: bool) {
++    if let Ok(mut pool) = pool.try_lock() {
++        pool.spare_idle_since = None;
++        if below_target {
++            pool.spare_trimmed = false;
++        }
++    }
++}
++
++pub(crate) fn spare_within_budget(below_target: bool) {
++    within_budget(&SCRATCH, below_target);
++}
++
++pub(crate) fn trim_idle_spare(now: u64, idle_ms: u64) {
++    // Drop the buffer outside the pool lock.
++    drop(take_spare(&SCRATCH, now, idle_ms));
++}
++
+ fn output_buffer(
+     bytes: u64,
+     make: impl FnOnce(u64) -> Option<ID3D12Resource>,
+@@ -90,7 +136,7 @@ fn output_buffer_in<T: Clone>(
+         return None;
+     }
+     let mut pool = scratch.lock().unwrap_or_else(|e| e.into_inner());
+-    for arena in &pool.arenas {
++    for (index, arena) in pool.arenas.iter().enumerate() {
+         // The pool is the only owner once all submitted work has retired.
+         // Only this lock can hand out a new reservation on an idle arena.
+         let at = if Arc::strong_count(arena) == 1 {
+@@ -100,7 +146,11 @@ fn output_buffer_in<T: Clone>(
+         };
+         if at + len <= SCRATCH_BYTES {
+             arena.used.store(at + len, Ordering::Relaxed);
+-            return Some((arena.buffer.clone(), at, arena.clone()));
++            let reservation = (arena.buffer.clone(), at, arena.clone());
++            if index != 0 {
++                pool.spare_idle_since = None;
++            }
++            return Some(reservation);
+         }
+     }
+     if pool.creating || pool.arenas.len() >= SCRATCH_ARENAS {
+@@ -115,6 +165,7 @@ fn output_buffer_in<T: Clone>(
+         buffer: buffer?,
+         used: AtomicU64::new(len),
+     });
++    pool.spare_idle_since = None;
+     pool.arenas.push(arena.clone());
+     Some((arena.buffer.clone(), 0, arena))
+ }
+@@ -379,6 +430,98 @@ mod tests {
+         assert!(output_buffer_in(&pool, 512, Some).is_some());
+     }
+ 
++    #[test]
++    fn only_a_cold_detile_spare_can_retire() {
++        let pool = Mutex::new(ScratchPool::new());
++        let reserve = || output_buffer_in(&pool, SCRATCH_BYTES, Some).unwrap();
++        let trim = |now| take_spare(&pool, now, 5_000);
++        let first = reserve();
++        assert!(trim(0).is_none());
++        let second = reserve();
++        let submitted = second.2.clone();
++        drop(second);
++        assert!(trim(1_000).is_none());
++        assert!(trim(9_000).is_none(), "submitted work still owns the second arena");
++        drop(submitted);
++        assert!(trim(10_000).is_none());
++        assert!(trim(9_000).is_none(), "clock moved back");
++        assert!(trim(14_999).is_none());
++        drop(reserve()); // the first arena is busy, so this reuses the second
++        assert!(trim(15_000).is_none(), "reuse must reset the idle clock");
++        assert!(trim(19_999).is_none());
++        let locked = pool.lock().unwrap();
++        assert!(trim(20_000).is_none(), "a sweep must not wait for a worker");
++        drop(locked);
++        let spare = trim(20_000).expect("cold spare retired");
++        assert!(!Arc::ptr_eq(&spare, &first.2));
++        drop(first);
++        assert!(trim(30_000).is_none());
++        assert!(trim(60_000).is_none(), "always keep the primary arena");
++        assert!(output_buffer_in(&pool, 512, |_| panic!("primary gone")).is_some());
++    }
++
++    #[test]
++    fn detile_spare_creation_and_retry_do_not_race_the_sweep() {
++        let pool = Mutex::new(ScratchPool::new());
++        let first = output_buffer_in(&pool, SCRATCH_BYTES, Some).unwrap();
++        let try_make = || output_buffer_in(&pool, SCRATCH_BYTES, |bytes| {
++            assert!(take_spare(&pool, 80_000, 0).is_none());
++            assert!(output_buffer_in(&pool, 512, |_| panic!("duplicate allocation")).is_none());
++            Some(bytes)
++        });
++        drop(try_make().unwrap());
++        assert!(take_spare(&pool, 80_000, 0).is_some());
++        assert!(output_buffer_in(&pool, 512, |_| None).is_none());
++        drop(try_make().unwrap());
++        assert!(take_spare(&pool, 90_000, 0).is_none(), "only one trim per pressure episode");
++        within_budget(&pool, false);
++        assert!(take_spare(&pool, 100_000, 0).is_none(), "near-budget oscillation");
++        within_budget(&pool, true);
++        assert!(take_spare(&pool, 120_000, 5_000).is_none(), "new spare gets its own age");
++        within_budget(&pool, false);
++        assert!(take_spare(&pool, 126_000, 5_000).is_none(), "aging restarts after relief");
++        assert!(take_spare(&pool, 131_000, 5_000).is_some());
++        drop(first);
++    }
++
++    #[test]
++    #[ignore = "isolated D3D12 detiling pool test"]
++    fn pressure_trim_keeps_one_warm_detile_buffer() {
++        use crate::hostmem::{Place, now};
++        let host = crate::host::host().unwrap();
++        let card = || now().pools[Pool::Streamed as usize][Place::Card as usize];
++        let base = card();
++        let reserve = || output_buffer(SCRATCH_BYTES, |size| host.uav_buffer(Pool::Streamed, size)).unwrap();
++        let first = reserve();
++        let second = reserve();
++        assert_eq!(card(), base + 2 * SCRATCH_BYTES);
++        trim_idle_spare(0, 5_000);
++        trim_idle_spare(10_000, 5_000);
++        assert_eq!(card(), base + 2 * SCRATCH_BYTES);
++        let warm = Arc::downgrade(&first.2);
++        drop((first, second));
++        trim_idle_spare(11_000, 5_000);
++        trim_idle_spare(15_999, 5_000);
++        assert_eq!(card(), base + 2 * SCRATCH_BYTES);
++        trim_idle_spare(16_000, 5_000);
++        assert_eq!(card(), base + SCRATCH_BYTES);
++        eprintln!("detile scratch bytes after pressure trim: {}", card() - base);
++        let reused = output_buffer(SCRATCH_BYTES, |_| panic!("expected a warm buffer")).unwrap();
++        assert!(Arc::ptr_eq(&reused.2, &warm.upgrade().unwrap()));
++        assert_eq!(reused.1, 0);
++        let second = reserve();
++        assert_eq!(card(), base + 2 * SCRATCH_BYTES);
++        assert_ne!(reused.0, second.0);
++        drop(second);
++        trim_idle_spare(30_000, 5_000);
++        trim_idle_spare(40_000, 5_000);
++        assert_eq!(card(), base + 2 * SCRATCH_BYTES, "avoid driver churn");
++        spare_within_budget(true);
++        trim_idle_spare(50_000, 5_000);
++        trim_idle_spare(55_000, 5_000);
++        assert_eq!(card(), base + SCRATCH_BYTES, "new pressure after recovery");
++    }
++
+     fn layout(
+         swizzle: Swizzle,
+         dimension: Dimension,
+diff --git a/crates/larp-gpu/src/heaps.rs b/crates/larp-gpu/src/heaps.rs
+index 02857f3..38ea0a0 100644
+--- a/crates/larp-gpu/src/heaps.rs
++++ b/crates/larp-gpu/src/heaps.rs
+@@ -1038,8 +1038,12 @@ pub(crate) fn trim_idle_card_spare() {
+     let Some(f) = crate::cardmem::figures() else { return };
+     let urgent = crate::cardmem::take_urgent_trim();
+     let over_budget = urgent || f.used > f.budget;
+-    if !over_budget && (!crate::cardmem::tight_budget() || f.used < f.target()) {
+-        return;
++    if !over_budget {
++        let below_target = f.used < f.target();
++        crate::detile_gpu::spare_within_budget(below_target);
++        if !crate::cardmem::tight_budget() || below_target {
++            return;
++        }
+     }
+     let now = crate::host::now_ms();
+     let idle_ms = if urgent {
+@@ -1049,6 +1053,11 @@ pub(crate) fn trim_idle_card_spare() {
+     } else {
+         SPARE_IDLE_MS
+     };
++    // Do not pay for another driver allocation on ordinary texture bursts.
++    // Keep a full idle interval even after a paging stall.
++    if over_budget {
++        crate::detile_gpu::trim_idle_spare(now, SPARE_IDLE_MS);
++    }
+     // Even an urgent trim must leave recently recycled list buffers alone.
+     // Drop cold buffers before locking the heaps they may return pieces to.
+     if crate::perf_flags::trim_list_buffers() {

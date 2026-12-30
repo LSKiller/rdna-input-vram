@@ -3,7 +3,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Destination,
-    [ValidateSet('DualSense', 'VramLifetime', 'VramCleanup', 'Reviews', 'Streaming', 'Buffers', 'Reconstruction')]
+    [ValidateSet('DualSense', 'VramLifetime', 'VramCleanup', 'Reviews', 'Streaming', 'Buffers', 'Reconstruction', 'Detiling')]
     [string]$Set = 'Reviews',
     [string]$Source = '.'
 )
@@ -30,6 +30,7 @@ $trees = @{
     Streaming = '474d1ec5c5c1e163a7fee96316fd1c0f77cff313'
     Buffers = '428301ebc357c37e2583813ba22c89ad01edd23c'
     Reconstruction = 'c813b14cdd3521c243ba252936b54c694c9d0952'
+    Detiling = 'fdd90442138e7efa553b8d8f090ad6a65bb7e603'
 }
 $series = @{
     DualSense = @(
@@ -61,9 +62,12 @@ $series = @{
         'reconstruction/0019-refused-rr-guides.patch'
         'reconstruction/0020-rr-reactive-mask.patch'
     )
+    Detiling = @(
+        'detiling/0021-cold-detile-spare.patch'
+    )
 }
 $series.Reviews = @($series.DualSense + $series.VramLifetime | Sort-Object) + $series.VramCleanup
-$order = @('Reviews', 'Streaming', 'Buffers', 'Reconstruction')
+$order = @('Reviews', 'Streaming', 'Buffers', 'Reconstruction', 'Detiling')
 $stages = if ($Set -in $order) {
     foreach ($stage in $order) {
         $stage

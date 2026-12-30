@@ -1,0 +1,72 @@
+diff --git a/crates/larp-gpu/src/detile_gpu.rs b/crates/larp-gpu/src/detile_gpu.rs
+index 51d248a..103ecb3 100644
+--- a/crates/larp-gpu/src/detile_gpu.rs
++++ b/crates/larp-gpu/src/detile_gpu.rs
+@@ -399,6 +399,67 @@ mod tests {
+     use super::*;
+     use larp_formats::texture::Desc;
+ 
++    #[test]
++    #[ignore = "isolated D3D12 diagnostic with a local cap and real sweep times"]
++    fn measure_idle_detile_buffers_with_launch_cap() {
++        use crate::hostmem::{Place, now};
++        use std::{thread, time::Duration};
++
++        let host = crate::host::host().unwrap();
++        let card = || now().pools[Pool::Streamed as usize][Place::Card as usize];
++        let base = card();
++        let take = || output_buffer(SCRATCH_BYTES, |n| host.uav_buffer(Pool::Streamed, n)).unwrap();
++        let first = take();
++        let second = take();
++        assert_eq!(card(), base + 2 * SCRATCH_BYTES);
++        drop((first, second));
++
++        // One process, no title. First allow plenty of time under the normal budget.
++        let check = |capped: bool| {
++            let at = crate::cardmem::figures().expect("local DXGI usage");
++            assert_eq!(at.used > at.budget, capped);
++            crate::heaps::trim_idle_card_spare();
++        };
++        check(false);
++        thread::sleep(Duration::from_millis(5_050));
++        check(false);
++        let normal = card() - base;
++        assert_eq!(normal, 2 * SCRATCH_BYTES);
++        // The cap changes only the layer's policy in this test process.
++        crate::cardmem::ask(Some(1 << 20));
++        thread::sleep(Duration::from_millis(100));
++        check(true);
++        assert_eq!(card(), base + normal);
++        thread::sleep(Duration::from_millis(5_050));
++        check(true);
++        let capped = card() - base;
++        // A new burst should leave both buffers ready throughout this episode.
++        let primary = take();
++        drop(take());
++        drop(primary);
++        check(true);
++        thread::sleep(Duration::from_millis(5_050));
++        check(true);
++        let repeated = card() - base;
++        assert_eq!(repeated, 2 * SCRATCH_BYTES);
++        // Observe actual recovery below the normal target, then a second cap.
++        crate::cardmem::ask(None);
++        thread::sleep(Duration::from_millis(100));
++        check(false);
++        let recovered = crate::cardmem::figures().unwrap();
++        assert!(recovered.used < recovered.target());
++        crate::cardmem::ask(Some(1 << 20));
++        thread::sleep(Duration::from_millis(100));
++        check(true);
++        thread::sleep(Duration::from_millis(5_050));
++        check(true);
++        let recapped = card() - base;
++        crate::cardmem::ask(None);
++        assert!(capped == SCRATCH_BYTES || capped == 2 * SCRATCH_BYTES);
++        assert_eq!(recapped, capped);
++        eprintln!("detile bytes normal={normal}, capped={capped}, new burst={repeated}, second episode={recapped}");
++    }
++
+     #[test]
+     fn scratch_pool_bounds_bursts_and_reuses_only_retired_space() {
+         let pool = Mutex::new(ScratchPool::new());

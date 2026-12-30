@@ -2,6 +2,24 @@
 
 These are proposed checks. The [automated results](REVIEW.md#automated-verification) cover input reports and budget logic. They do not measure driver behavior or performance.
 
+## Isolated GPU checks
+
+The [local runner](tools/gpu_checks.py) builds the GPU unit test executable once and matches its ignored checks against an explicit list. It runs each selected check in a new process. It leaves out benchmarks, vendor runtime calls and the optional D3D12 debug-layer check by default. Some checks use a real graphics queue. Close any running game before comparing memory figures.
+
+From a [prepared source checkout](README.md#reproduce-a-review) with Windows build prerequisites and Python 3, run the following for the three published reviews.
+
+```powershell
+python ..\rdna-input-vram\tools\gpu_checks.py --expect 18
+```
+
+With the cumulative `Detiling` set use `--expect 27`. For any individual PR or a different checkout, use `--list` to see which tests are present. The list operation builds the executable and enumerates its checks without starting a GPU test. Each requested count includes the debug check if enabled. A missing test or mismatched count makes the command fail before that suite runs.
+
+The two legacy ordering checks use `LARP_DEFER_LISTS=0` and `LARP_TILES_AFTER_COPIES=0` respectively. The packing check uses `LARP_PACK_COPIES=1`. Each setting applies only to its own test. The runner clears these overrides for the other child processes and leaves the parent environment intact.
+
+Use `--debug-layer` to add `detile_gpu::tests::gpu_matches_cpu_detile_byte_for_byte` when the D3D12 debug layer is available. The [functional comparison for patch 21](detiling/README.md#correctness) compares CPU and GPU data without debugging messages. It cannot detect all API usage errors the debug layer might report.
+
+The runner does not launch a title, install anything, collect controller identifiers or upload logs. Cargo uses the project's locked dependencies. The regular tests remain separate and run with `cargo test --locked --no-fail-fast --workspace`.
+
 ## DualSense
 
 Use the same settings on the base and patch 01. Start with native PlayStation HID enabled, no virtual controller remapper and no forced SDL routing. Use two different physical controllers. The reader can identify the same unit across transports.

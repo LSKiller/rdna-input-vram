@@ -10,7 +10,7 @@ The three GTA Hub pull requests each target the same upstream revision. Reviewer
 
 The [individual follow-up patches 09–12](followup/README.md) remain available for testing each change on top of #65. Choose **either** those four patches **or** the single #66 patch. Applying both would duplicate the changes. All 1,250 enabled library tests passed with patches 01–12 together.
 
-A separate integration run merged the published branches for #66, #65 and #64 (tree `40289a7a13d96ec41e07e40d82c0ed7e05609a74`). All 1,250 enabled tests passed again across the GPU, HLE and overlay libraries, plus 11 opt-in GPU tests in isolated processes. In-game measurements and physical controller checks remain open.
+The three published branches together produce tree `40289a7a13d96ec41e07e40d82c0ed7e05609a74`. The same tree reconstructed from this repository passed **1,885 regular workspace tests** and [18 separate GPU checks](TESTING.md#isolated-gpu-checks). The optimized executable started with both help commands. In-game measurements and physical controller checks remain open.
 
 ## Reproduce a review
 
@@ -37,6 +37,7 @@ Choose a **new destination** for each run. The script uses local patches, applie
 | `Streaming` | Reviews and 13–16 |
 | `Buffers` | Reviews and 13–18 |
 | `Reconstruction` | Reviews and 13–20 |
+| `Detiling` | Reviews and 13–21 |
 
 For a set including #64 add `-p larp-hle` to the library tests. The isolated GPU checks are described in the linked experiment notes. Use [the test guide](TESTING.md) to check controller behavior and compare memory use in a game.
 
@@ -47,6 +48,8 @@ For a set including #64 add `-p larp-hle` to the library tests. The isolated GPU
 [Experiments 17 and 18](buffers/README.md) cover Frame Warp output lifetime and packing small GPU buffers. A [40-pair D3D12 comparison](buffers/packing.csv) shows both peak reductions and cases with higher retained memory after a partial release. The patch for each experiment applies directly to the base revision.
 
 [Experiments 19 and 20](reconstruction/README.md) address refused Ray Reconstruction requests and redundant fallback masks. The tests include a gated queue and byte comparisons with synthetic shader inputs. A live NVIDIA run is still needed.
+
+[Experiment 21](detiling/README.md) retires one 8 MiB detiling buffer only after sustained pressure and idle time. It keeps the first buffer warm and limits repeated allocation stalls. The [timings](detiling/timing.csv) include slow recreations.
 
 Use the [local CSV reader](TESTING.md#compare-logs-without-sharing-raw-data) to compare the layer's accounting with Windows local and shared memory on a real run. It reads both summary lines and the more frequent host device reports.
 

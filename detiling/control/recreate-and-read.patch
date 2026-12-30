@@ -1,0 +1,138 @@
+diff --git a/crates/larp-gpu/src/detile_gpu.rs b/crates/larp-gpu/src/detile_gpu.rs
+index 51d248a..58eacaf 100644
+--- a/crates/larp-gpu/src/detile_gpu.rs
++++ b/crates/larp-gpu/src/detile_gpu.rs
+@@ -522,6 +522,49 @@ mod tests {
+         assert_eq!(card(), base + SCRATCH_BYTES, "new pressure after recovery");
+     }
+ 
++    #[test]
++    #[ignore = "isolated D3D12 diagnostic for pressure trim and next-use latency"]
++    fn measure_spare_reacquisition() {
++        use crate::hostmem::{Place, now};
++        use std::time::Instant;
++
++        let host = crate::host::host().unwrap();
++        let card = || now().pools[Pool::Streamed as usize][Place::Card as usize];
++        let base = card();
++        let take = || output_buffer(SCRATCH_BYTES, |n| host.uav_buffer(Pool::Streamed, n)).unwrap();
++        let primary = take();
++        drop(take());
++        let measure = || {
++            let start = Instant::now();
++            let reservation = take();
++            let elapsed = start.elapsed().as_nanos();
++            assert!(!Arc::ptr_eq(&primary.2, &reservation.2));
++            drop(reservation);
++            elapsed
++        };
++        for i in 0u64..64 {
++            let mut warm = 0;
++            if i % 2 == 0 {
++                warm = measure();
++            }
++            // Advance only the test's sweep times. There is no sleep here.
++            spare_within_budget(true);
++            let now = i * 10_000;
++            trim_idle_spare(now, 5_000);
++            assert_eq!(card(), base + 2 * SCRATCH_BYTES);
++            let start = Instant::now();
++            trim_idle_spare(now + 5_000, 5_000);
++            let retire = start.elapsed().as_nanos();
++            assert_eq!(card(), base + SCRATCH_BYTES);
++            let cold = measure();
++            assert_eq!(card(), base + 2 * SCRATCH_BYTES);
++            if i % 2 == 1 {
++                warm = measure();
++            }
++            eprintln!("detile_sample {i},{warm},{retire},{cold}");
++        }
++    }
++
+     fn layout(
+         swizzle: Swizzle,
+         dimension: Dimension,
+@@ -636,6 +679,17 @@ mod tests {
+     #[test]
+     #[ignore = "requires a D3D12 device"]
+     fn gpu_matches_cpu_detile_byte_for_byte() {
++        compare_detiling(false);
++    }
++
++    /// The original test above still requires and checks debug messages.
++    #[test]
++    #[ignore = "isolated D3D12 detiling readback with repeated recovery, no debug layer"]
++    fn detile_after_reclaim_matches_cpu_without_debug_layer() {
++        compare_detiling(true);
++    }
++
++    fn compare_detiling(reclaim: bool) {
+         use windows::core::Interface;
+         use windows::Win32::Foundation::CloseHandle;
+         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+@@ -647,15 +701,20 @@ mod tests {
+ 
+         // SAFETY: the device, queue, buffers and list live until the fence completes.
+         unsafe {
+-            let mut debug = None;
+-            D3D12GetDebugInterface(&mut debug).expect("D3D12 debug layer");
+-            let debug: ID3D12Debug = debug.expect("D3D12 debug layer");
+-            debug.EnableDebugLayer();
++            if !reclaim {
++                let mut debug = None;
++                D3D12GetDebugInterface(&mut debug).expect("D3D12 debug layer");
++                let debug: ID3D12Debug = debug.expect("D3D12 debug layer");
++                debug.EnableDebugLayer();
++            }
+             let mut device = None;
+             D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).expect("D3D12 device");
+             let device: ID3D12Device = device.expect("D3D12 device");
+-            let messages: ID3D12InfoQueue = device.cast().expect("debug messages");
+-            messages.ClearStoredMessages();
++            let messages = (!reclaim).then(|| {
++                let messages: ID3D12InfoQueue = device.cast().expect("debug messages");
++                messages.ClearStoredMessages();
++                messages
++            });
+             let pass = make_pass_for(&device).expect("detile shader");
+             let queue: ID3D12CommandQueue = device
+                 .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+@@ -804,6 +863,7 @@ mod tests {
+                         D3D12_RESOURCE_STATE_COMMON,
+                     ))
+                 };
++                let primary = reclaim.then(|| output_buffer(SCRATCH_BYTES, make_output).expect("warm primary"));
+                 let _dummy = output_buffer(512, make_output).expect("scratch reservation");
+                 let (output, output_at, scratch) =
+                     output_buffer(output_bytes as u64, make_output).expect("scratch output");
+@@ -863,6 +923,10 @@ mod tests {
+                 )]);
+                 list.CopyTextureRegion(&readback_location, 0, 0, 0, &texture_location, None);
+                 list.Close().expect("close");
++                if let Some(first) = &primary {
++                    assert!(!Arc::ptr_eq(&first.2, &prepared._scratch));
++                    assert!(take_spare(&SCRATCH, 0, 0).is_none(), "recorded work owns its output");
++                }
+                 queue.ExecuteCommandLists(&[Some(list.cast().expect("command list"))]);
+                 let fence: ID3D12Fence =
+                     device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("fence");
+@@ -888,6 +952,19 @@ mod tests {
+                     );
+                 }
+                 readback.Unmap(0, None);
++                device.GetDeviceRemovedReason().expect("live after submission");
++                let Some(messages) = messages.as_ref() else {
++                    let old = Arc::downgrade(&prepared._scratch);
++                    drop((_dummy, prepared));
++                    spare_within_budget(true);
++                    trim_idle_spare(1_000, 5_000);
++                    assert!(old.upgrade().is_some(), "recent spare");
++                    trim_idle_spare(6_000, 5_000);
++                    assert!(old.upgrade().is_none(), "the spare must go after completion");
++                    assert_eq!(SCRATCH.lock().unwrap().arenas.len(), 1);
++                    eprintln!("detile_reclaimed {width}x{height} {bpe} bytes {swizzle:?}, matched {} bytes", expected.len());
++                    continue;
++                };
+                 let mut errors = Vec::new();
+                 for i in 0..messages.GetNumStoredMessages() {
+                     let mut size = 0;
