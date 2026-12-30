@@ -125,7 +125,7 @@ index d2136f4829cf42f8e0a2c4169f57f95de9821db6..abb6b7ea6ad1172df883f2146b4a59db
 diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
 --- a/crates/larp-gpu/src/host.rs
 +++ b/crates/larp-gpu/src/host.rs
-@@ -17215,6 +17245,10 @@ impl Host {
+@@ -17215,5 +17215,9 @@ impl Host {
      /// if the host has such heaps (`GPUUploadHeapSupported`; a large BAR).
      /// Starts in the common state. Counted in `pool` (`crate::hostmem`).
      pub(crate) fn card_mapped_buffer(&self, pool: Pool, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
@@ -135,4 +135,3 @@ diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
 +        }
          self.card_mapped_buffer_as(pool, size, false)
      }
-
