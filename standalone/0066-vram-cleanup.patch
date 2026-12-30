@@ -1,0 +1,1079 @@
+From 5cad065db59b63170ed80e09e466c8b1e8659e87 Mon Sep 17 00:00:00 2001
+From: LSKiller <lskiller@noreply.git.gtahub.st>
+Date: Wed, 30 Dec 2026 10:55:07 +0000
+Subject: [PATCH] Release unused frame generation, sharpening and alias cache
+ resources
+
+---
+ crates/larp-gpu/src/dlssfg.rs   | 143 ++++++++++++++++++--
+ crates/larp-gpu/src/frame.rs    |   1 +
+ crates/larp-gpu/src/host.rs     |   5 +-
+ crates/larp-gpu/src/hudless.rs  | 230 ++++++++++++++++++++++++++------
+ crates/larp-gpu/src/poolheap.rs | 183 +++++++++++++++++++++++++
+ crates/larp-gpu/src/regions.rs  |  33 +++++
+ crates/larp-gpu/src/sharpen.rs  | 126 ++++++++++++++---
+ 7 files changed, 644 insertions(+), 77 deletions(-)
+
+diff --git a/crates/larp-gpu/src/dlssfg.rs b/crates/larp-gpu/src/dlssfg.rs
+index 293e14b..b8c9c8b 100644
+--- a/crates/larp-gpu/src/dlssfg.rs
++++ b/crates/larp-gpu/src/dlssfg.rs
+@@ -448,9 +448,8 @@ pub(crate) fn dlss_wanted() -> bool {
+ }
+ 
+ /// The frames generated to each of the title's as of its last present (0:
+-/// off), and the generator (its index and one; 0: off); changed only by
+-/// [`switch`], under the lock of [`PRESENTING`], which holds a presenting
+-/// side exactly while they are not 0.
++/// off), and the generator (its index and one; 0: off). The presenting
++/// thread updates these in `switch` and the Streamline path.
+ static GENERATED_EACH: AtomicU32 = AtomicU32::new(0);
+ static RUNNING: AtomicU32 = AtomicU32::new(0);
+ 
+@@ -480,7 +479,25 @@ pub fn generated_each() -> u32 {
+ 
+ /// The generator that generates now.
+ pub fn running() -> Option<Generator> {
+-    Generator::ALL.into_iter().find(|g| g.index() as u32 + 1 == RUNNING.load(Relaxed))
++    let active = RUNNING.load(Relaxed);
++    Generator::ALL.into_iter().find(|g| g.index() as u32 + 1 == active)
++}
++
++/// Only FSR reads the pre-composite copy. MVFG takes the presented picture
++/// and Streamline prepares its own colour on the presenting thread.
++#[inline]
++pub(crate) fn fsr_running() -> bool {
++    RUNNING.load(Relaxed) == Generator::Fsr.index() as u32 + 1
++}
++
++/// Publish the switch before retiring the capture cache. Draws recheck the
++/// active generator under the cache lock. An FSR count change keeps the ring.
++pub(crate) fn set_running(generator: Option<Generator>) {
++    let next = generator.map_or(0, |g| g.index() as u32 + 1);
++    let previous = RUNNING.swap(next, Relaxed);
++    if previous != next && previous == Generator::Fsr.index() as u32 + 1 {
++        crate::hudless::reset();
++    }
+ }
+ 
+ fn held<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+@@ -776,10 +793,14 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
+     Some(made)
+ }
+ 
++fn inputs_wanted() -> bool {
++    generated_each() != 0 || crate::xefg::presents() || crate::framewarp::wants_inputs()
++}
++
+ /// Captures the title thread's camera and consumed-input state before an
+ /// upscaler dispatch is deferred onto a thin-list translator thread.
+ pub(crate) fn snapshot_for_deferred() -> Option<(Option<Camera>, crate::framewarp::ConsumedInput)> {
+-    if generated_each() == 0 && !crate::xefg::presents() && !crate::framewarp::wants_inputs() {
++    if !inputs_wanted() {
+         return None;
+     }
+     Some((
+@@ -792,7 +813,7 @@ pub(crate) fn snapshot_for_deferred() -> Option<(Option<Camera>, crate::framewar
+ /// `title_list`: the frame's depth and motion vectors are copied where the
+ /// dispatch stands, and its camera is read.
+ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
+-    if generated_each() == 0 && !crate::xefg::presents() && !crate::framewarp::wants_inputs() {
++    if !inputs_wanted() {
+         return;
+     }
+     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
+@@ -1769,6 +1790,10 @@ fn give_up(generator: Generator, why: std::fmt::Arguments) {
+     }
+ }
+ 
++fn release_idle<T>(pool: &mut Vec<Arc<T>>) {
++    pool.retain(|copies| Arc::strong_count(copies) > 1);
++}
++
+ /// Inputs gathered so far are let go: no present takes them.
+ fn forget_inputs() {
+     {
+@@ -1777,7 +1802,28 @@ fn forget_inputs() {
+         PENDING_ANY.store(false, Relaxed);
+         *held(&SUBMITTED) = None;
+     }
+-    held(&COPIES).retain(|copies| Arc::strong_count(copies) > 1);
++    release_idle(&mut held(&COPIES));
++}
++
++/// A list can still own its pair at switch-off, or finish recording just
++/// after forget_inputs. Revisit these on the host's once-a-second sweep.
++/// A busy queue or pool can wait for the next sweep. Keep the same lock
++/// order as submitted and never wait on a presentation fence here.
++pub(crate) fn trim_inactive_inputs() {
++    if inputs_wanted() {
++        return;
++    }
++    let Ok(mut pending) = PENDING.try_lock() else { return };
++    let Ok(mut submitted) = SUBMITTED.try_lock() else { return };
++    let Ok(mut pool) = COPIES.try_lock() else { return };
++    if inputs_wanted() {
++        return;
++    }
++    pending.clear();
++    PENDING_ANY.store(false, Relaxed);
++    *submitted = None;
++    drop((pending, submitted));
++    release_idle(&mut pool);
+ }
+ 
+ /// Releases stopped FSR state only after its last submitted list finishes.
+@@ -1809,7 +1855,7 @@ fn switch(
+         drop_finished(presenting);
+         forget_inputs();
+         GENERATED_EACH.store(0, Relaxed);
+-        RUNNING.store(0, Relaxed);
++        set_running(None);
+         tracing::info!("frame generation: off; the title's frames are presented as they are");
+         return 0;
+     }
+@@ -1841,7 +1887,7 @@ fn switch(
+         }
+     }
+     GENERATED_EACH.store(wanted, Relaxed);
+-    RUNNING.store(generator.index() as u32 + 1, Relaxed);
++    set_running(Some(generator));
+     tracing::info!(
+         generated_each = wanted,
+         "{} frame generation: on, {wanted} generated to each frame of the title ({}x)",
+@@ -2405,7 +2451,7 @@ fn streamline_off() {
+     crate::streamline::dlssg(false, 1);
+     SL_EACH.store(0, Relaxed);
+     GENERATED_EACH.store(0, Relaxed);
+-    RUNNING.store(0, Relaxed);
++    set_running(None);
+     if let Some(side) = held(&SL_SIDE).as_mut() {
+         side.reap();
+     }
+@@ -2471,7 +2517,7 @@ fn streamline_frame(
+         }
+         SL_EACH.store(count, Relaxed);
+         GENERATED_EACH.store(count, Relaxed);
+-        RUNNING.store(Generator::Dlss.index() as u32 + 1, Relaxed);
++        set_running(Some(Generator::Dlss));
+         tracing::info!(
+             generated_each = count,
+             "DLSS frame generation: on, {count} generated to each frame of the title ({}x); Streamline presents \
+@@ -2480,6 +2526,13 @@ fn streamline_frame(
+         );
+     }
+     if count == 0 {
++        // The last tag list can finish after streamline_off's first reap.
++        // Keep Streamline's own resources and release only completed holds.
++        if let Some(side) = held(&SL_SIDE).as_mut()
++            && !side.retiring.is_empty()
++        {
++            side.reap();
++        }
+         return false;
+     }
+     TITLE_FRAMES.fetch_add(1, Relaxed);
+@@ -3175,6 +3228,74 @@ pub(crate) fn report(frames: f64) {
+ mod tests {
+     use super::{Arc, COPY_SLOTS, CopySlot, Generator, auto_generator_of, camera_cut, copy_slot, most_for, shows};
+ 
++    #[test]
++    fn idle_sweeps_wait_for_the_last_input_owner() {
++        let mut pool = vec![Arc::new(1), Arc::new(2)];
++        let idle = Arc::downgrade(&pool[0]);
++        let recorded = pool[1].clone();
++        let presenting = recorded.clone();
++        super::release_idle(&mut pool);
++        assert!(idle.upgrade().is_none());
++        assert_eq!(pool.len(), 1);
++        drop(recorded);
++        super::release_idle(&mut pool);
++        assert!(Arc::ptr_eq(&pool[0], &presenting));
++        drop(presenting);
++        super::release_idle(&mut pool);
++        assert!(pool.is_empty());
++    }
++
++    #[test]
++    #[ignore = "requires an isolated D3D12 process with frame generation and Frame Warp off"]
++    fn inactive_sweep_releases_depth_and_vectors_after_the_list_finishes() {
++        use super::{
++            COPIES, GENERATED_EACH, INPUT_REST, Relaxed, forget_inputs, held, input_copies, texture, trim_inactive_inputs,
++        };
++        use crate::hostmem::{Place, Pool, now};
++        use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D};
++        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R32_FLOAT, DXGI_SAMPLE_DESC};
++
++        assert!(!super::inputs_wanted());
++        assert!(held(&COPIES).is_empty());
++        let make = |format| {
++            let desc = D3D12_RESOURCE_DESC {
++                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
++                Width: 1920,
++                Height: 1080,
++                DepthOrArraySize: 1,
++                MipLevels: 1,
++                Format: format,
++                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++                ..Default::default()
++            };
++            texture(&desc, INPUT_REST).expect("D3D12 input")
++        };
++        let depth = make(DXGI_FORMAT_R32_FLOAT);
++        let vectors = make(DXGI_FORMAT_R16G16_FLOAT);
++        let bytes = || now().pools[Pool::FrameGen as usize][Place::Card as usize];
++        let baseline = bytes();
++        let recorded = input_copies(&depth, &vectors).expect("input copies");
++        let allocated = bytes() - baseline;
++        assert!(allocated > 0);
++        forget_inputs();
++        trim_inactive_inputs();
++        assert_eq!(bytes(), baseline + allocated);
++        drop(recorded);
++        // A reactivation before the next sweep must preserve a reusable pair.
++        GENERATED_EACH.store(1, Relaxed);
++        trim_inactive_inputs();
++        GENERATED_EACH.store(0, Relaxed);
++        assert_eq!(bytes(), baseline + allocated);
++        let guard = held(&COPIES);
++        trim_inactive_inputs();
++        assert_eq!(guard.len(), 1);
++        drop(guard);
++        trim_inactive_inputs();
++        assert!(held(&COPIES).is_empty());
++        assert_eq!(bytes(), baseline);
++        eprintln!("1920x1080 depth and motion pair released {allocated} allocation bytes");
++    }
++
+     #[test]
+     fn mvfg_keeps_its_own_most_and_never_shows_on_amds_swap_chain() {
+         assert_eq!(most_for(Generator::Mvfg, crate::mvfg::MOST, 3), 5, "6x, whatever Streamline said");
+diff --git a/crates/larp-gpu/src/frame.rs b/crates/larp-gpu/src/frame.rs
+index 8ee07fc..c970025 100644
+--- a/crates/larp-gpu/src/frame.rs
++++ b/crates/larp-gpu/src/frame.rs
+@@ -343,6 +343,7 @@ pub(crate) extern "system" fn wait(
+         // The title's frame as it begins one: the origin event's new token.
+         larp_tracy::frame_mark_named!("title frame (origin event)");
+         crate::host::tick();
++        crate::poolheap::prune_obsolete();
+         crate::cardmem::pressure_tick(frame);
+         crate::stall::start();
+         crate::reflex::submit_begin();
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 8229efa..1ed97fe 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -741,6 +741,7 @@ fn sweep() {
+     crate::drivercache::start();
+     crate::shadow::let_go_idle();
+     crate::heaps::trim_idle_card_spare();
++    crate::dlssfg::trim_inactive_inputs();
+     let finished = finished();
+     crate::shadow::trim_uploads(finished, now);
+     crate::heapfeed::trim_uploads(finished, now);
+@@ -16412,8 +16413,8 @@ impl Host {
+         let shot = crate::capture::take_shot();
+         let read_now = shot.is_some() || crate::capture::wanted(frame) || crate::capture::listed(frame);
+         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
+-        // Sharpening turned off: its idle scratch texture goes (#3741).
+-        crate::sharpen::trim_disabled();
++        // Release sharpening scratch when disabled or unused for a while.
++        crate::sharpen::trim_scratch();
+         let xefg = crate::xefg::presents();
+         let dlssfg_t0 = std::time::Instant::now();
+         let dlssfg_presented = !xefg && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, size, size, format, read_now, p.flip_queue.as_ref());
+diff --git a/crates/larp-gpu/src/hudless.rs b/crates/larp-gpu/src/hudless.rs
+index 76d822e..b3bb4d1 100644
+--- a/crates/larp-gpu/src/hudless.rs
++++ b/crates/larp-gpu/src/hudless.rs
+@@ -1,14 +1,12 @@
+-//! The colour of a presented frame without the title's interface, for
+-//! frame generation's UI exclusion (DLSS-G's `DLSSG.HUDLess`, FSR's
+-//! `hudless`): where the interface is drawn into the texture the title
+-//! presents by one triangle of the interface composite, the texture as it
+-//! is before that draw is copied into one of our textures in front of it,
+-//! and the present after the list's submission tags the frame with the
+-//! copy. Mirrors `victory-gpu`'s `streamline.rs` hudless capture.
++//! FSR frame generation needs the frame's colour without the interface.
++//! When the title composites its interface onto the presented texture,
++//! copy that texture just before the composite draw. The next present
++//! after submission tags the frame with the copy. Mirrors `victory-gpu`'s
++//! `streamline.rs` hudless capture.
+ //!
+ //! A copy is recorded by [`before_target_draw`], called from
+ //! `crate::draw` before a draw into a single colour target with no
+-//! depth, while frame generation is on ([`wanted`]): the target is one
++//! depth, while FSR generation is on ([`wanted`]): the target is one
+ //! the title presents ([`SHOWN`]) and the draw is the title's interface
+ //! composite ([`INTERFACE_COMPOSITE`]; `triangle`: one triangle, one
+ //! instance). One copy a list ([`crate::host::HostList::hudless`]); a
+@@ -37,13 +35,13 @@ use crate::pipeline::host::HostPipeline;
+ /// blake3's first 16 hex digits), as `victory-gpu` names the same draw.
+ pub(crate) const INTERFACE_COMPOSITE: [&str; 2] = ["0602c2384acbb3b2", "a78d088fa55aa495"];
+ 
+-/// Whether draws are looked at for the colour without the interface:
+-/// frame generation is on (`crate::dlssfg`), and the capture has not been
+-/// switched off with `LARP_FG_HUDLESS=0` (the escape hatch if the composite
+-/// detection ever misbehaves on a machine: frame generation then works
+-/// exactly as it did before this capture existed).
++/// Only FSR consumes this capture. Streamline prepares its own colour,
++/// and MVFG does not take a separate HUD-less input.
+ #[inline]
+ pub(crate) fn wanted() -> bool {
++    if !crate::dlssfg::fsr_running() {
++        return false;
++    }
+     static OFF: AtomicBool = AtomicBool::new(false);
+     static CHECKED: AtomicBool = AtomicBool::new(false);
+     if !CHECKED.load(Ordering::Relaxed) {
+@@ -55,7 +53,7 @@ pub(crate) fn wanted() -> bool {
+             tracing::info!("hudless: LARP_FG_HUDLESS=0, interface capture off");
+         }
+     }
+-    !OFF.load(Ordering::Relaxed) && crate::dlssfg::generated_each() != 0
++    !OFF.load(Ordering::Relaxed)
+ }
+ 
+ /// The host textures of the last presents (their addresses): the textures
+@@ -85,7 +83,54 @@ struct HudlessTextures {
+     textures: [ID3D12Resource; 4],
+ }
+ 
+-static HUD_TEXTURES: Mutex<Option<HudlessTextures>> = Mutex::new(None);
++struct CaptureRing<T> {
++    ring: Option<T>,
++    reset_through: u64,
++}
++
++impl<T> CaptureRing<T> {
++    fn acquire(
++        &mut self,
++        id: u64,
++        fits: impl FnOnce(&T) -> bool,
++        make: impl FnOnce() -> Option<T>,
++    ) -> Option<&T> {
++        // A draw that was delayed across an off/on cycle must not repopulate the ring.
++        if id <= self.reset_through {
++            return None;
++        }
++        if !self.ring.as_ref().is_some_and(fits) {
++            // Lists and queued copies retain their own references. Release the old
++            // ring's references before allocating four textures at the new size.
++            drop(self.ring.take());
++            self.ring = make();
++        }
++        self.ring.as_ref()
++    }
++}
++
++static HUD_TEXTURES: Mutex<CaptureRing<HudlessTextures>> = Mutex::new(CaptureRing {
++    ring: None,
++    reset_through: 0,
++});
++
++/// Called after leaving FSR. Match the lock order in `hudless_texture` and
++/// `submitted`. Drop cache references outside the locks. Recorded lists and
++/// the presentation fence keep their own references until the GPU is done.
++pub(crate) fn reset() {
++    let retired = {
++        let mut slot = lock(&HUD_TEXTURES);
++        let mut pending = lock(&HUD_PENDING);
++        let mut submitted = lock(&HUD_SUBMITTED);
++        // Reserve a sequence number so every racing draw falls on one side of reset.
++        slot.reset_through = HUD_NEXT_ID.fetch_add(1, Ordering::Relaxed) + 1;
++        for shown in &SHOWN {
++            shown.store(0, Ordering::Relaxed);
++        }
++        (slot.ring.take(), std::mem::take(&mut *pending), std::mem::take(&mut *submitted))
++    };
++    drop(retired);
++}
+ 
+ // Since the last line about it (every ten seconds): copies recorded,
+ // presents tagged with one, presents with frame generation on that had
+@@ -177,10 +222,6 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
+     // The host copy outlives the title's release of its resource until the
+     // list has run.
+     list.hold(Box::new(host_texture));
+-    let mut pending = lock(&HUD_PENDING);
+-    pending.retain(|c| id.saturating_sub(c.id) < 16);
+-    pending.push(Copied { id, target: shown, texture: copy });
+-    drop(pending);
+     list.mark_hudless(id);
+     HUD_COUNTS[HUD_COPIES].fetch_add(1, Ordering::Relaxed);
+     static ONCE: AtomicBool = AtomicBool::new(false);
+@@ -227,7 +268,10 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
+     };
+     let size = [desc.Width as u32, desc.Height];
+     let mut slot = lock(&HUD_TEXTURES);
+-    if slot.as_ref().is_none_or(|t| t.size != size || t.format != format.0) {
++    if !wanted() {
++        return None;
++    }
++    let ring = slot.acquire(id, |t| t.size == size && t.format == format.0, || {
+         let mut ours = desc;
+         ours.Format = format;
+         ours.Flags = D3D12_RESOURCE_FLAG_NONE;
+@@ -236,25 +280,26 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
+             .map(|_| crate::dlssfg::texture(&ours, D3D12_RESOURCE_STATE_COPY_DEST))
+             .collect::<Option<Vec<_>>>()?;
+         let textures: [ID3D12Resource; 4] = textures.try_into().ok()?;
+-        *slot = Some(HudlessTextures { size, format: format.0, textures });
+-    }
+-    let textures = &slot.as_ref()?.textures;
++        Some(HudlessTextures { size, format: format.0, textures })
++    })?;
++    let textures = &ring.textures;
+     // A texture a copy still to be presented names is not written over.
+-    let pending = lock(&HUD_PENDING);
++    let mut pending = lock(&HUD_PENDING);
+     let submitted = lock(&HUD_SUBMITTED);
+     let busy = |t: &ID3D12Resource| {
+         let at = t.as_raw() as usize;
+         pending.iter().chain(submitted.iter()).any(|c| c.texture.as_raw() as usize == at)
+     };
+-    for i in 0..4 {
+-        let pick = (id as usize + i) % 4;
+-        if !busy(&textures[pick]) {
+-            return Some(textures[pick].clone());
+-        }
+-    }
+-    drop((pending, submitted));
+-    HUD_COUNTS[HUD_BUSY].fetch_add(1, Ordering::Relaxed);
+-    None
++    let Some(pick) = (0..4).map(|i| (id as usize + i) % 4).find(|&i| !busy(&textures[i])) else {
++        HUD_COUNTS[HUD_BUSY].fetch_add(1, Ordering::Relaxed);
++        return None;
++    };
++    // Reserve before releasing the ring lock. Neither reset nor another
++    // recording can slip between selecting the texture and publishing it.
++    let copy = textures[pick].clone();
++    pending.retain(|c| id.saturating_sub(c.id) < 16);
++    pending.push(Copied { id, target: target.as_raw() as usize, texture: copy.clone() });
++    Some(copy)
+ }
+ 
+ /// A host list that recorded copy `id` of the colour without the interface
+@@ -263,26 +308,24 @@ pub(crate) fn submitted(id: u64) {
+     if id == 0 {
+         return;
+     }
+-    let copied = {
+-        let mut pending = lock(&HUD_PENDING);
+-        let at = pending.iter().position(|c| c.id == id);
+-        at.map(|i| pending.swap_remove(i))
+-    };
+-    if let Some(copied) = copied {
++    // A transfer cannot straddle reset and publish an old copy afterwards.
++    let mut pending = lock(&HUD_PENDING);
++    if let Some(at) = pending.iter().position(|c| c.id == id) {
+         let mut submitted = lock(&HUD_SUBMITTED);
+         if submitted.len() >= 8 {
+             submitted.remove(0);
+         }
+-        submitted.push(copied);
++        submitted.push(pending.swap_remove(at));
+     }
+ }
+ 
+ /// At a present of host texture `shown`: it is one the title presents
+ /// ([`SHOWN`]), and the first copy of it submitted since its last present,
+-/// if any, is the frame's colour without the interface. Called for every
+-/// present, frame generation or not: a copy is never left for a later
+-/// frame's present to take.
++/// if any, is the frame's colour without the interface.
+ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
++    if !wanted() {
++        return None;
++    }
+     let shown_addr = shown.as_raw() as usize;
+     if !SHOWN.iter().any(|s| s.load(Ordering::Relaxed) == shown_addr) {
+         SHOWN[SHOWN_NEXT.fetch_add(1, Ordering::Relaxed) as usize % SHOWN.len()].store(shown_addr, Ordering::Relaxed);
+@@ -292,7 +335,7 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
+     submitted.retain(|c| c.target != shown_addr);
+     if first.is_some() {
+         HUD_COUNTS[HUD_TAGGED].fetch_add(1, Ordering::Relaxed);
+-    } else if wanted() {
++    } else {
+         HUD_COUNTS[HUD_MISSING].fetch_add(1, Ordering::Relaxed);
+     }
+     // Every ten seconds: where the copies stand.
+@@ -316,3 +359,102 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
+     }
+     first.map(|c| c.texture)
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn hudless_delayed_capture_cannot_repopulate_a_reset_ring() {
++        let mut slot = CaptureRing { ring: None, reset_through: 10 };
++        for id in [9, 10] {
++            assert!(slot.acquire(id, |_| true, || panic!("stale allocation")).is_none());
++        }
++        assert_eq!(slot.acquire(11, |_| false, || Some(42)), Some(&42));
++        assert!(slot.acquire(9, |_| false, || panic!("stale resize")).is_none());
++        assert_eq!(slot.acquire(12, |_| true, || panic!("cache hit")), Some(&42));
++    }
++
++    #[test]
++    fn hudless_resize_drops_old_ring_before_allocation_and_can_retry() {
++        use std::sync::Arc;
++        let old = Arc::new(1);
++        let observed = Arc::downgrade(&old);
++        let mut slot = CaptureRing { ring: Some(old), reset_through: 0 };
++        let failed = slot.acquire(1, |_| false, || {
++            assert!(observed.upgrade().is_none());
++            None
++        });
++        assert!(failed.is_none());
++        assert_eq!(slot.acquire(2, |_| false, || Some(Arc::new(2))).map(|v| **v), Some(2));
++    }
++
++    #[test]
++    #[ignore = "run alone on a D3D12 adapter with LARP_FG_HUDLESS enabled"]
++    fn hudless_ring_releases_only_cache_references_when_fsr_stops() {
++        use crate::dlssfg::{Generator, set_running};
++        use crate::hostmem::{Place, Pool};
++        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC;
++        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
++
++        let host = crate::host::host().expect("D3D12 host");
++        let list = host.new_list().expect("command list");
++        let bytes = || crate::hostmem::now().pools[Pool::FrameGen as usize][Place::Card as usize];
++        let initial = bytes();
++        let desc = D3D12_RESOURCE_DESC {
++            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
++            Width: 1920,
++            Height: 1080,
++            DepthOrArraySize: 1,
++            MipLevels: 1,
++            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
++            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++            ..Default::default()
++        };
++        let source = crate::dlssfg::texture(&desc, D3D12_RESOURCE_STATE_COPY_DEST).unwrap();
++        let baseline = bytes();
++        let one = baseline - initial;
++        assert!(one > 0);
++
++        set_running(Some(Generator::Fsr));
++        assert!(wanted());
++        let next = || HUD_NEXT_ID.fetch_add(1, Ordering::Relaxed) + 1;
++        let first = next();
++        let capture = hudless_texture(&source, first).unwrap();
++        list.keep(&capture);
++        list.close();
++        drop(capture);
++        submitted(first);
++        let second = next();
++        drop(hudless_texture(&source, second).unwrap());
++        let delayed = next();
++        let ring = bytes();
++        assert_eq!(ring, baseline + 4 * one);
++        set_running(Some(Generator::Fsr));
++        assert_eq!(bytes(), ring);
++        set_running(None);
++        let held = bytes();
++        assert!(!wanted());
++        assert!(lock(&HUD_PENDING).is_empty());
++        assert!(lock(&HUD_SUBMITTED).is_empty());
++        submitted(second);
++        assert!(lock(&HUD_SUBMITTED).is_empty());
++        assert_eq!(held, baseline + one);
++        list.release();
++        let released = bytes();
++        eprintln!("FrameGen bytes with source: baseline={baseline} ring={ring} list_held={held} released={released}");
++        assert_eq!(released, baseline);
++
++        set_running(Some(Generator::Fsr));
++        assert!(hudless_texture(&source, delayed).is_none());
++        drop(hudless_texture(&source, next()).unwrap());
++        set_running(Some(Generator::Mvfg));
++        assert!(!wanted());
++        assert_eq!(bytes(), baseline);
++        set_running(Some(Generator::Dlss));
++        assert!(!wanted());
++        set_running(None);
++        drop(source);
++        assert_eq!(bytes(), initial);
++    }
++}
+diff --git a/crates/larp-gpu/src/poolheap.rs b/crates/larp-gpu/src/poolheap.rs
+index e99eca4..6d14d4d 100644
+--- a/crates/larp-gpu/src/poolheap.rs
++++ b/crates/larp-gpu/src/poolheap.rs
+@@ -126,6 +126,7 @@ pub(crate) enum Where {
+ }
+ 
+ /// A reservation's layout.
++#[cfg_attr(test, derive(Default))]
+ struct Layout {
+     range: (usize, usize),
+     /// Which placement of the pool it is of
+@@ -153,6 +154,56 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
+     STATE.lock().unwrap_or_else(|e| e.into_inner())
+ }
+ 
++/// A replacement or cut can leave the old layout cached indefinitely if
++/// the title never requests a host copy in the new range.
++static PRUNE_DUE: AtomicBool = AtomicBool::new(false);
++
++/// Called with the reservation table locked. Only signal frame maintenance.
++pub(crate) fn reservations_changed() {
++    PRUNE_DUE.store(true, Release);
++}
++
++/// At frame start, release obsolete cache references even without a layout
++/// miss. Live resources retain their own heap references through [`hold`].
++pub(crate) fn prune_obsolete() {
++    prune_if_due(&PRUNE_DUE, &STATE, crate::regions::try_pool_snapshot);
++}
++
++fn prune_if_due(
++    due: &AtomicBool,
++    cache: &Mutex<Option<State>>,
++    snapshot: impl FnOnce() -> Option<crate::regions::PoolSnapshot>,
++) {
++    // Clear before taking the snapshot so a concurrent change stays pending.
++    if !due.load(Relaxed) || !due.swap(false, Acquire) {
++        return;
++    }
++    let mut guard = match cache.try_lock() {
++        Ok(guard) => guard,
++        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
++        Err(std::sync::TryLockError::WouldBlock) => {
++            due.store(true, Release);
++            return;
++        }
++    };
++    let Some(s) = guard.as_mut() else { return };
++    if s.layouts.is_empty() && s.refused.is_empty() {
++        return;
++    }
++    // As in place(), STATE comes first. A completed rebuild must be judged
++    // against current reservations, never a snapshot taken before the lock.
++    let Some(live) = snapshot() else {
++        due.store(true, Release);
++        return;
++    };
++    let current = |range, placement| placement == live.placement && live.ranges.contains(&range);
++    s.refused.retain(|&(start, end, p)| current((start, end), p));
++    let obsolete: Vec<_> = s.layouts.extract_if(.., |l| !current(l.range, l.placement)).collect();
++    drop(guard);
++    // The final COM release may call into the driver. Neither lock is held.
++    drop(obsolete);
++}
++
+ // Since the start.
+ const LAID_OUT: usize = 0;
+ const PLACED_TEXTURES: usize = 1;
+@@ -1343,6 +1394,138 @@ fn allowed_overlap(common: u64, bytes_a: u64, size_a: u64, bytes_b: u64, size_b:
+     scaled(bytes_a, size_a).min(scaled(bytes_b, size_b))
+ }
+ 
++#[cfg(test)]
++mod cleanup_tests {
++    use super::*;
++    use crate::regions::PoolSnapshot;
++
++    fn cached_layout(range: (usize, usize), placement: u64) -> Layout {
++        Layout { range, placement, ..Layout::default() }
++    }
++
++    #[test]
++    fn frame_prunes_a_reused_range_without_waiting_for_a_layout_miss() {
++        let range = (0x1000, 0x5000);
++        let cache = Mutex::new(Some(State {
++            layouts: vec![cached_layout(range, 1)],
++            refused: vec![(range.0, range.1, 1)],
++            ..State::default()
++        }));
++        let due = AtomicBool::new(true);
++        prune_if_due(&due, &cache, || Some(PoolSnapshot { placement: 2, ranges: vec![range] }));
++        assert!(!due.load(Relaxed));
++        let state = cache.into_inner().unwrap().unwrap();
++        assert!(state.layouts.is_empty() && state.refused.is_empty());
++    }
++
++    #[test]
++    fn frame_preserves_a_rebuilt_layout_and_all_current_segments() {
++        let (left, right) = ((0x1000, 0x2000), (0x3000, 0x5000));
++        let cache = Mutex::new(Some(State {
++            layouts: vec![
++                cached_layout(left, 1),
++                cached_layout((left.0, right.1), 2),
++                cached_layout(left, 2),
++                cached_layout(right, 2),
++            ],
++            refused: vec![(left.0, left.1, 1), (left.0, right.1, 2), (right.0, right.1, 2)],
++            ..State::default()
++        }));
++        let due = AtomicBool::new(true);
++        prune_if_due(&due, &cache, || Some(PoolSnapshot { placement: 2, ranges: vec![left, right] }));
++        let state = cache.into_inner().unwrap().unwrap();
++        let kept = state.layouts.iter().map(|l| (l.range, l.placement)).collect::<Vec<_>>();
++        assert_eq!(kept, [(left, 2), (right, 2)]);
++        assert_eq!(state.refused, [(right.0, right.1, 2)]);
++    }
++
++    #[test]
++    fn frame_retries_busy_locks_and_keeps_a_concurrent_change_pending() {
++        let range = (0x1000, 0x5000);
++        let cache = Mutex::new(Some(State {
++            layouts: vec![cached_layout(range, 1)],
++            ..State::default()
++        }));
++        let due = AtomicBool::new(false);
++        prune_if_due(&due, &cache, || panic!("idle frame must skip the snapshot"));
++        due.store(true, Release);
++        let busy = cache.lock().unwrap();
++        prune_if_due(&due, &cache, || panic!("busy cache must skip the snapshot"));
++        drop(busy);
++        assert!(due.load(Relaxed));
++        prune_if_due(&due, &cache, || None);
++        assert!(due.load(Relaxed));
++        prune_if_due(&due, &cache, || {
++            due.store(true, Release);
++            Some(PoolSnapshot { placement: 1, ranges: vec![range] })
++        });
++        assert!(due.load(Relaxed));
++        assert_eq!(cache.lock().unwrap().as_ref().unwrap().layouts.len(), 1);
++        prune_if_due(&due, &cache, || Some(PoolSnapshot { placement: 1, ranges: Vec::new() }));
++        assert!(!due.load(Relaxed));
++        assert!(cache.into_inner().unwrap().unwrap().layouts.is_empty());
++    }
++
++    #[test]
++    #[ignore = "requires an isolated hardware D3D12 process for alias heap accounting"]
++    fn placed_buffers_keep_the_heap_alive_after_pruning() {
++        use crate::hostmem::{Place as MemoryPlace, Pool, now};
++        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON;
++        use windows::Win32::Graphics::Dxgi::{
++            CreateDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_FLAGS,
++            IDXGIAdapter1, IDXGIFactory4,
++        };
++        let device = &crate::host::host().expect("D3D12 device").device;
++        // SAFETY: query the live device's adapter and its description.
++        let adapter = unsafe {
++            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
++            let adapter: IDXGIAdapter1 = factory.EnumAdapterByLuid(device.GetAdapterLuid()).unwrap();
++            adapter.GetDesc1().unwrap()
++        };
++        assert_eq!(adapter.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32, 0);
++        eprintln!("Adapter {}", String::from_utf16_lossy(&adapter.Description).trim_end_matches('\0'));
++        let desc = D3D12_HEAP_DESC {
++            SizeInBytes: 2 << 20,
++            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
++            Alignment: PAGE as u64,
++            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
++        };
++        let bytes = || now().pools[Pool::AliasPool as usize][MemoryPlace::Card as usize];
++        let before = bytes();
++        let mut heap: Option<ID3D12Heap> = None;
++        // SAFETY: an aligned default heap and a live output slot.
++        unsafe { device.CreateHeap(&desc, &mut heap) }.unwrap();
++        let heap = heap.unwrap();
++        crate::hostmem::heap(crate::hostmem::Pool::AliasPool, &heap);
++        let place = |offset| {
++            let mut resource: Option<ID3D12Resource> = None;
++            // SAFETY: two disjoint 1 MiB buffers, never submitted to a queue.
++            unsafe {
++                device.CreatePlacedResource(
++                    &heap, offset, &buffer_desc(1 << 20), D3D12_RESOURCE_STATE_COMMON,
++                    None, &mut resource,
++                )
++            }.unwrap();
++            let resource = resource.unwrap();
++            assert!(hold(&resource, &heap));
++            resource
++        };
++        let first = place(0);
++        let second = place(1 << 20);
++        let range = (0, desc.SizeInBytes as usize);
++        let mut layout = cached_layout(range, 1);
++        layout.heaps.push(heap);
++        let cache = Mutex::new(Some(State { layouts: vec![layout], ..State::default() }));
++        prune_if_due(&AtomicBool::new(true), &cache, || Some(PoolSnapshot { placement: 2, ranges: vec![range] }));
++        assert!(cache.lock().unwrap().as_ref().unwrap().layouts.is_empty());
++        assert_eq!(bytes(), before + desc.SizeInBytes);
++        drop(first);
++        assert_eq!(bytes(), before + desc.SizeInBytes);
++        drop(second);
++        assert_eq!(bytes(), before);
++    }
++}
++
+ #[cfg(test)]
+ mod alias_policy_tests {
+     use super::*;
+diff --git a/crates/larp-gpu/src/regions.rs b/crates/larp-gpu/src/regions.rs
+index 1402ad4..35b6415 100644
+--- a/crates/larp-gpu/src/regions.rs
++++ b/crates/larp-gpu/src/regions.rs
+@@ -982,6 +982,33 @@ pub(crate) fn pool_placements() -> u64 {
+     POOL_PLACEMENTS.load(Relaxed)
+ }
+ 
++/// One observation of the placement and all remaining segments, including
++/// cuts made by other reservations without a change of placement.
++pub(crate) struct PoolSnapshot {
++    pub(crate) placement: u64,
++    pub(crate) ranges: Vec<(usize, usize)>,
++}
++
++/// Frame maintenance can retry next frame if a reservation is in progress.
++/// Read both fields under the same guard, without re-entering the index.
++pub(crate) fn try_pool_snapshot() -> Option<PoolSnapshot> {
++    let owned = match OWNED.table.try_read() {
++        Ok(guard) => guard,
++        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
++        Err(std::sync::TryLockError::WouldBlock) => return None,
++    };
++    let ranges = match owned.pool_count {
++        0 => Vec::new(),
++        1 => vec![(owned.pool_min, owned.pool_max)],
++        _ => owned.map
++            .range(owned.pool_min..owned.pool_max)
++            .filter(|(_, (_, owner))| *owner == Owner::Pool)
++            .map(|(&start, &(end, _))| (start, end))
++            .collect(),
++    };
++    Some(PoolSnapshot { placement: pool_placements(), ranges })
++}
++
+ /// The alias pool's reservation that holds `address`.
+ #[inline]
+ pub(crate) fn pool_range_of(address: usize) -> Option<(usize, usize)> {
+@@ -1264,6 +1291,12 @@ fn own(base: usize, len: usize, kind: u32, flags: u64, protect: u32, title_place
+         owned.recompute_bounds();
+         OWNED.fast.publish(&owned);
+     }
++    // Reusing the exact same addresses still advances POOL_PLACEMENTS.
++    // Only signal here: never take the layout lock or release a heap in
++    // the reservation hook.
++    if changed || (kind, flags, protect) == POOL {
++        crate::poolheap::reservations_changed();
++    }
+ }
+ 
+ /// Rebuilds `snapshot` from `regions` for [`in_execute_read`].
+diff --git a/crates/larp-gpu/src/sharpen.rs b/crates/larp-gpu/src/sharpen.rs
+index 242cd70..e3feba5 100644
+--- a/crates/larp-gpu/src/sharpen.rs
++++ b/crates/larp-gpu/src/sharpen.rs
+@@ -27,7 +27,8 @@
+ //! The upscaler writes directly into our scratch UAV texture (`src`), then
+ //! this pass reads `src` (`SRV`) and writes the sharpened image straight
+ //! into the title's `output` (`UAV`) with zero full-frame copy. The scratch
+-//! texture is dropped once sharpening is turned off ([`trim_disabled`]).
++//! texture is dropped once sharpening is turned off or the pass stays idle
++//! ([`trim_scratch`]).
+ 
+ use std::ffi::c_void;
+ use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
+@@ -79,7 +80,7 @@ impl Mode {
+ /// The strength asked for, 0 (off) to 1, as an `f32`'s bits.
+ static ASKED: AtomicU32 = AtomicU32::new(0);
+ /// Sharpening was turned off: the scratch texture is dropped at the next
+-/// present ([`trim_disabled`]).
++/// present ([`trim_scratch`]).
+ static TRIM_DISABLED: AtomicBool = AtomicBool::new(false);
+ 
+ /// Which sharpening filter is selected (`Mode::Rcas` by default).
+@@ -95,22 +96,33 @@ pub fn ask(strength: f64) {
+     }
+ }
+ 
+-/// Drops the idle scratch texture once sharpening is off, at a present
+-/// (driver work stays out of the settings callback). Lists already recorded
+-/// hold their own references to it (#3741).
+-pub(crate) fn trim_disabled() {
+-    if TRIM_DISABLED.load(Relaxed)
+-        && TRIM_DISABLED.swap(false, AcqRel)
+-        && let Some(Some(pass)) = PASS.get()
+-    {
+-        drop(take_disabled_copy(&ASKED, &pass.copy));
++/// FSR's built-in sharpening bypasses this pass even at positive strength.
++/// Keep its scratch through short gaps, but not a whole session after a switch.
++const SCRATCH_IDLE_FRAMES: u64 = 120;
++
++fn scratch_idle(last_use: u64, frame: u64) -> bool {
++    last_use != 0 && frame.saturating_sub(last_use) >= SCRATCH_IDLE_FRAMES
++}
++
++/// Trim at present, outside the settings callback. Recorded lists hold
++/// their own references to the scratch texture (#3741).
++pub(crate) fn trim_scratch() {
++    let disabled = TRIM_DISABLED.load(Relaxed) && TRIM_DISABLED.swap(false, AcqRel);
++    let Some(Some(pass)) = PASS.get() else { return };
++    let frame = crate::frame::current();
++    if disabled || scratch_idle(pass.last_use.load(Relaxed), frame) {
++        drop(take_unused_copy(&ASKED, &pass.copy, &pass.last_use, frame));
+     }
+ }
+ 
+-fn take_disabled_copy<T>(asked: &AtomicU32, copy: &Mutex<Option<T>>) -> Option<T> {
++fn take_unused_copy<T>(asked: &AtomicU32, copy: &Mutex<Option<T>>, last_use: &AtomicU64, frame: u64) -> Option<T> {
+     let mut copy = copy.lock().unwrap_or_else(|e| e.into_inner());
+-    // Sharpening may have been turned on again while the request waited.
+-    if asked.load(Acquire) == 0 { copy.take() } else { None }
++    // A dispatch may have reused or replaced the texture since the fast check.
++    if asked.load(Acquire) != 0 && !scratch_idle(last_use.load(Relaxed), frame) {
++        return None;
++    }
++    last_use.store(0, Relaxed);
++    copy.take()
+ }
+ 
+ /// The strength asked for, 0 (off) to 1.
+@@ -440,6 +452,8 @@ struct Pass {
+     nis_root: OnceLock<windows::core::Result<ID3D12RootSignature>>,
+     pipelines: [OnceLock<Option<ID3D12PipelineState>>; 6],
+     copy: Mutex<Option<(ID3D12Resource, Mode)>>,
++    /// Last successful scratch use, updated under `copy`. Zero means no cache.
++    last_use: AtomicU64,
+ }
+ 
+ // SAFETY: D3D12 objects are free-threaded.
+@@ -542,6 +556,7 @@ impl Pass {
+                 nis_root: OnceLock::new(),
+                 pipelines: [const { OnceLock::new() }; 6],
+                 copy: Mutex::new(None),
++                last_use: AtomicU64::new(0),
+             })
+         }
+     }
+@@ -606,6 +621,7 @@ impl Pass {
+                     return None;
+                 }
+                 *checked = mode;
++                self.last_use.store(crate::frame::current().max(1), Relaxed);
+                 return Some(c.clone());
+             }
+         }
+@@ -613,6 +629,10 @@ impl Pass {
+             give_up(mode, format!("the output's format {} cannot be read and stored by its shader on this host", desc.Format.0));
+             return None;
+         }
++        // A different size or format cannot reuse this target. Release our
++        // reference before asking the driver for another full-frame allocation.
++        self.last_use.store(0, Relaxed);
++        drop(copy.take());
+         let made_desc = D3D12_RESOURCE_DESC {
+             MipLevels: 1,
+             Alignment: 0,
+@@ -655,6 +675,7 @@ impl Pass {
+             mode.label(),
+         );
+         *copy = Some((made.clone(), mode));
++        self.last_use.store(crate::frame::current().max(1), Relaxed);
+         Some(made)
+     }
+ }
+@@ -872,7 +893,7 @@ mod tests {
+             ask(off);
+             assert_eq!(strength().to_bits(), 0);
+             assert!(TRIM_DISABLED.load(Acquire));
+-            trim_disabled();
++            trim_scratch();
+             assert!(!TRIM_DISABLED.load(Relaxed));
+             ask(off);
+             assert!(!TRIM_DISABLED.load(Relaxed));
+@@ -894,10 +915,12 @@ mod tests {
+         let recorded = Arc::new(1);
+         let weak = Arc::downgrade(&recorded);
+         let cache = Mutex::new(Some((recorded.clone(), Mode::Nis)));
+-        assert!(take_disabled_copy(&asked, &cache).is_none());
++        let last = AtomicU64::new(1);
++        assert!(take_unused_copy(&asked, &cache, &last, 1).is_none());
+         asked.store(0, Release);
+-        drop(take_disabled_copy(&asked, &cache));
++        drop(take_unused_copy(&asked, &cache, &last, 1));
+         assert!(cache.lock().unwrap().is_none());
++        assert_eq!(last.load(Relaxed), 0);
+         // A recorded list's reference outlives the cache's.
+         assert!(weak.upgrade().is_some());
+         drop(recorded);
+@@ -908,12 +931,75 @@ mod tests {
+     fn rapid_off_on_keeps_the_validated_scratch_until_the_next_off() {
+         let asked = AtomicU32::new(0.2f32.to_bits());
+         let cache = Mutex::new(Some((42, Mode::Cas)));
++        let last = AtomicU64::new(1);
+         asked.store(0, Release);
+         asked.store(0.7f32.to_bits(), Release);
+-        assert!(take_disabled_copy(&asked, &cache).is_none());
++        assert!(take_unused_copy(&asked, &cache, &last, 2).is_none());
+         asked.store(0, Release);
+-        assert_eq!(take_disabled_copy(&asked, &cache), Some((42, Mode::Cas)));
+-        assert!(take_disabled_copy(&asked, &cache).is_none());
++        assert_eq!(take_unused_copy(&asked, &cache, &last, 2), Some((42, Mode::Cas)));
++        assert!(take_unused_copy(&asked, &cache, &last, 2).is_none());
++    }
++
++    #[test]
++    fn idle_scratch_expires_at_positive_strength_without_releasing_recorded_lists() {
++        use std::sync::Arc;
++
++        let asked = AtomicU32::new(0.6f32.to_bits());
++        let recorded = Arc::new(42);
++        let weak = Arc::downgrade(&recorded);
++        let cache = Mutex::new(Some((recorded.clone(), Mode::Nis)));
++        let last = AtomicU64::new(10);
++        let deadline = 10 + SCRATCH_IDLE_FRAMES;
++        assert!(take_unused_copy(&asked, &cache, &last, deadline - 1).is_none());
++        drop(take_unused_copy(&asked, &cache, &last, deadline));
++        assert!(cache.lock().unwrap().is_none());
++        assert!(!scratch_idle(last.load(Relaxed), u64::MAX));
++        assert!(weak.upgrade().is_some());
++        drop(recorded);
++        assert!(weak.upgrade().is_none());
++    }
++
++    #[test]
++    fn stale_idle_check_spares_scratch_reused_before_the_cache_lock() {
++        let asked = AtomicU32::new(0.6f32.to_bits());
++        let cache = Mutex::new(Some(42));
++        let last = AtomicU64::new(1);
++        let frame = 1 + SCRATCH_IDLE_FRAMES;
++        assert!(scratch_idle(last.load(Relaxed), frame));
++        last.store(frame + 1, Relaxed);
++        assert!(take_unused_copy(&asked, &cache, &last, frame).is_none());
++        assert_eq!(take_unused_copy(&asked, &cache, &last, frame + 1 + SCRATCH_IDLE_FRAMES), Some(42));
++    }
++
++    #[test]
++    #[ignore = "requires an isolated D3D12 process for scratch texture accounting"]
++    fn idle_sharpen_target_survives_in_a_recorded_list_only() {
++        use crate::hostmem::{Place, Pool, now};
++        let device = &crate::host::host().expect("D3D12 device").device;
++        let pass = pass(device).expect("sharpening pass");
++        let desc = D3D12_RESOURCE_DESC {
++            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
++            Width: 3840,
++            Height: 2160,
++            DepthOrArraySize: 1,
++            MipLevels: 1,
++            Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
++            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++            ..Default::default()
++        };
++        let bytes = || now().pools[Pool::Sharpen as usize][Place::Card as usize];
++        let baseline = bytes();
++        ask(0.5);
++        let recorded = pass.copy(device, &desc, Mode::Nis, true).expect("scratch");
++        let allocated = bytes() - baseline;
++        assert!(allocated > 0);
++        let deadline = pass.last_use.load(Relaxed) + SCRATCH_IDLE_FRAMES;
++        drop(take_unused_copy(&ASKED, &pass.copy, &pass.last_use, deadline));
++        assert!(pass.copy.lock().unwrap().is_none());
++        assert_eq!(bytes(), baseline + allocated);
++        drop(recorded);
++        assert_eq!(bytes(), baseline);
++        eprintln!("3840x2160 RGBA16F scratch released {allocated} allocation bytes");
+     }
+ 
+     #[test]

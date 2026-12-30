@@ -1,6 +1,23 @@
 # Releasing unused GPU resources after settings changes
 
-These four patches build on [VRAM #65](https://git.gtahub.st/VGLALALA/vodka-rdna/pulls/65) at `317a8ba12938dcc68edc87aeb445b88322024a0d`. They are separate from that pull request. Each applies on its own to that revision. [Compare only the follow-up on GTA Hub](https://git.gtahub.st/LSKiller/vodka-rdna/compare/gpu/vram-lifetime...gpu/vram-followup).
+The four changes are in [GTA Hub PR #66](https://git.gtahub.st/VGLALALA/vodka-rdna/pulls/66). For individual comparisons, patches 09–12 below each apply on their own to [VRAM #65](https://git.gtahub.st/VGLALALA/vodka-rdna/pulls/65) at `317a8ba12938dcc68edc87aeb445b88322024a0d`. [Compare the split series on GTA Hub](https://git.gtahub.st/LSKiller/vodka-rdna/compare/gpu/vram-lifetime...gpu/vram-followup).
+
+## Standalone pull request
+
+The [single patch for #66](../standalone/0066-vram-cleanup.patch) applies directly to `5564fcdbd3b48e52b9ccdd1167502db2a4d4c854`. It includes its own alias heap test and uses the original reservation lookup to keep the change independent of #65. Choose this patch or the split series, never both.
+
+Run the following in a clean source checkout at that revision with this repository beside it.
+
+```powershell
+git am --whitespace=error ..\rdna-input-vram\standalone\0066-vram-cleanup.patch
+if ($LASTEXITCODE -ne 0) { throw 'Patch replay stopped' }
+git rev-parse 'HEAD^{tree}'
+cargo test --locked --no-fail-fast -p larp-gpu -p larp-overlay --lib
+```
+
+The replay matched [commit 5cad065](https://git.gtahub.st/LSKiller/vodka-rdna/commit/5cad065db59b63170ed80e09e466c8b1e8659e87) with tree `940d80323acac3f9c6769d708f7011bd549888fe`. All 904 enabled GPU and 49 overlay tests passed. Four additional isolated D3D12 tests passed. Use the first three names under [Reproduce](#reproduce) and replace the fourth with `poolheap::cleanup_tests::placed_buffers_keep_the_heap_alive_after_pruning`.
+
+Merging #65 and #66 in either order produced tree `74f8c255a3fbcfe5b6fe460c45570a76dd781ae1`. All 913 GPU and 49 overlay tests passed there along with five separate D3D12 checks, including both alias heap tests.
 
 ## What stays allocated
 
@@ -34,7 +51,7 @@ A second clean checkout started at `5564fcdbd3` and applied patches 01–12 in o
 
 ## Reproduce
 
-Start with a clean checkout of the #65 revision above and this repository beside it. If you have applied patches 01–08, you can start there too. From a clean upstream checkout, apply the [first series](../README.md#apply-to-an-existing-checkout) before checking the follow-up. In PowerShell, from the source checkout, run
+For the split series, start with a clean checkout of the #65 revision above and this repository beside it. If you have applied patches 01–08, you can start there too. From a clean upstream checkout, apply the [first series](../README.md#apply-to-an-existing-checkout) before checking the follow-up. In PowerShell, from the source checkout, run
 
 ```powershell
 $patches = (Get-ChildItem ..\rdna-input-vram\followup\*.patch | Sort-Object Name).FullName

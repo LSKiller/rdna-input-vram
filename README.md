@@ -1,8 +1,16 @@
 # Vodka RDNA · DualSense input and VRAM
 
-The first eight changes are under review on GTA Hub in [DualSense #64](https://git.gtahub.st/VGLALALA/vodka-rdna/pulls/64) and [VRAM #65](https://git.gtahub.st/VGLALALA/vodka-rdna/pulls/65). The [VRAM follow-up](followup/README.md) contains four additional patches and isolated D3D12 measurements. It applies on top of the GPU changes in #65. The instructions below cover the original eight patches.
+The three GTA Hub pull requests each target the same upstream revision. Reviewers can test any one on its own.
 
-All 1,250 enabled library tests passed when applying the twelve patches together. [View the GPU follow-up diff](https://git.gtahub.st/LSKiller/vodka-rdna/compare/gpu/vram-lifetime...gpu/vram-followup) or [reproduce the measurements](followup/README.md#reproduce).
+| Pull request | Scope | Local reproduction |
+|---|---|---|
+| [#64 · DualSense](https://git.gtahub.st/VGLALALA/vodka-rdna/pulls/64) | Native pad input and motor stop retry | Patches 01 and 05 |
+| [#65 · VRAM budget and tracking](https://git.gtahub.st/VGLALALA/vodka-rdna/pulls/65) | Copy budget, frame inputs and alias heap tracking | Patches 02–04 and 06–08 |
+| [#66 · VRAM cleanup](https://git.gtahub.st/VGLALALA/vodka-rdna/pulls/66) | Four cache lifetime changes after graphics settings change | [Standalone patch and checks](followup/README.md#standalone-pull-request) |
+
+The [individual follow-up patches 09–12](followup/README.md) remain available for testing each change on top of #65. Choose **either** those four patches **or** the single #66 patch. Applying both would duplicate the changes. All 1,250 enabled library tests passed with patches 01–12 together.
+
+A separate integration run merged the published branches for #66, #65 and #64 (tree `40289a7a13d96ec41e07e40d82c0ed7e05609a74`). All 1,250 enabled tests passed again across the GPU, HLE and overlay libraries, plus 11 opt-in GPU tests in isolated processes. In-game measurements and physical controller checks remain open.
 
 ## Initial review
 
