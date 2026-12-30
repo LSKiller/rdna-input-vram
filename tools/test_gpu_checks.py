@@ -5,7 +5,7 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 
-from gpu_checks import CHECKS, DEBUG, FLAGS, environment, passed, plan
+from gpu_checks import ADAPTER_CHECKS, CHECKS, DEBUG, FLAGS, LARGE_HEAP, adapter_report, environment, passed, plan
 
 
 class CheckSelection(unittest.TestCase):
@@ -17,6 +17,31 @@ class CheckSelection(unittest.TestCase):
         self.assertEqual(len(set(CHECKS)), len(CHECKS))
         self.assertNotIn(DEBUG, CHECKS)
         self.assertTrue(set(FLAGS).issubset(CHECKS))
+
+    def test_small_adapter_excludes_only_the_large_tile_check(self):
+        listing = "\n".join(f"{case}: test" for case in CHECKS)
+        selected = plan(listing, False, len(CHECKS) - 1, skip_large_heap=True)
+        self.assertEqual(selected, [case for case in CHECKS if case != LARGE_HEAP])
+        self.assertEqual(plan(listing, False, len(CHECKS)), list(CHECKS))
+
+    def test_adapter_subset_requires_a_device_match(self):
+        listing = "\n".join(f"{case}: test" for case in CHECKS)
+        self.assertEqual(plan(listing, False, len(ADAPTER_CHECKS), adapter_only=True), list(ADAPTER_CHECKS))
+        self.assertNotIn(LARGE_HEAP, ADAPTER_CHECKS)
+        marker = "rdna_device name=Example GPU dedicated=12345678 uma=false"
+        self.assertEqual(adapter_report("test case ... " + marker + "\nok", "Example GPU"), marker)
+        with self.assertRaises(RuntimeError):
+            adapter_report(marker, "Example")
+        with self.assertRaises(RuntimeError):
+            adapter_report("test result: ok.", "Example GPU")
+
+    def test_adapter_override_is_local(self):
+        binary = Path("target/debug/deps/test.exe")
+        with patch.dict(os.environ, {"RDNA_TEST_ADAPTER": "inherited"}):
+            self.assertNotIn("RDNA_TEST_ADAPTER", environment(binary, CHECKS[0]))
+            env = environment(binary, CHECKS[0], "Example GPU")
+            self.assertEqual(env["RDNA_TEST_ADAPTER"], "Example GPU")
+            self.assertEqual(os.environ["RDNA_TEST_ADAPTER"], "inherited")
 
     def test_missing_and_unexpected_counts_stop_the_run(self):
         with self.assertRaises(RuntimeError):

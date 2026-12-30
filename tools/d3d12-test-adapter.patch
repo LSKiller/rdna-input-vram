@@ -1,0 +1,43 @@
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 0ec45bf..23c1a87 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -2302,8 +2302,38 @@ fn create() -> windows::core::Result<Host> {
+         // even where high performance is asked for).
+         let fastest = std::env::var("LARP_GPU").is_ok_and(|v| v.trim().eq_ignore_ascii_case("high"));
+         let adapter = if fastest { roomiest_card() } else { None };
++        #[cfg(test)]
++        let factory = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?;
++        #[cfg(test)]
++        let name = |d: &DXGI_ADAPTER_DESC1| {
++            let end = d.Description.iter().position(|&x| x == 0).unwrap_or(d.Description.len());
++            String::from_utf16_lossy(&d.Description[..end])
++        };
++        #[cfg(test)]
++        let adapter = if let Ok(requested) = std::env::var("RDNA_TEST_ADAPTER") {
++            let selected = (0..)
++                .map_while(|i| factory.EnumAdapters1(i).ok())
++                .find(|a| a.GetDesc1().is_ok_and(|d| {
++                    d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0 && name(&d) == requested
++                }))
++                .expect("exact hardware adapter name required");
++            Some(selected.cast::<windows::core::IUnknown>()?)
++        } else {
++            adapter
++        };
+         D3D12CreateDevice(adapter.as_ref(), D3D_FEATURE_LEVEL_12_0, &mut device)?;
+         let device = device.ok_or_else(windows::core::Error::empty)?;
++        #[cfg(test)]
++        {
++            let desc = factory.EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid())?.GetDesc1()?;
++            let mut architecture = D3D12_FEATURE_DATA_ARCHITECTURE1::default();
++            device.CheckFeatureSupport(
++                D3D12_FEATURE_ARCHITECTURE1,
++                (&mut architecture as *mut D3D12_FEATURE_DATA_ARCHITECTURE1).cast(),
++                std::mem::size_of_val(&architecture) as u32,
++            )?;
++            eprintln!("rdna_device name={} dedicated={} uma={}", name(&desc), desc.DedicatedVideoMemory, architecture.UMA.as_bool());
++        }
+         // Before any swap chain is made (skip Streamline if Intel XeSS FG is requested).
+         if !crate::xefg::on() {
+             crate::streamline::init(&device);

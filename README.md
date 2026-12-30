@@ -10,7 +10,7 @@ The three GTA Hub pull requests each target the same upstream revision. Reviewer
 
 The [individual follow-up patches 09–12](followup/README.md) remain available for testing each change on top of #65. Choose **either** those four patches **or** the single #66 patch. Applying both would duplicate the changes. All 1,250 enabled library tests passed with patches 01–12 together.
 
-The three published branches together produce tree `40289a7a13d96ec41e07e40d82c0ed7e05609a74`. The same tree reconstructed from this repository passed **1,885 regular workspace tests** and [18 separate GPU checks](TESTING.md#isolated-gpu-checks). The optimized executable started with both help commands. In-game measurements and physical controller checks remain open.
+The three published branches together produce tree `40289a7a13d96ec41e07e40d82c0ed7e05609a74`. The same tree reconstructed from this repository passed **1,885 regular workspace tests** and [18 separate GPU checks](TESTING.md#isolated-gpu-checks). The optimized executable started with both help commands. Six of these checks also passed on both a dedicated RX 9070 XT and an integrated Radeon using the [test-only adapter selector](TESTING.md#small-adapters-and-systems-with-two-gpus). In-game measurements and physical controller checks remain open.
 
 ## Reproduce a review
 

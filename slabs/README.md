@@ -31,7 +31,7 @@ Five cases ended on a full heap and released 16 MiB sooner. The three partial en
 
 The standalone tree is `b39b7bc357c095b2fa4d27f4c4537660b24f51e4`. Its 897 GPU and 49 overlay tests passed plus one isolated D3D12 lifetime test. The regression cases cover the final aligned request with growth disabled, a failed last placement, bounds under churn, and a tail still too small for the next request.
 
-The [combined checkout](../README.md#reproduce-a-review) with #64, #65, #66 and experiments 13–22 produced tree `b94f06a4c34677219db39ba214dab85bb3b76c17`. All 1,895 enabled tests passed with `cargo test --locked --no-fail-fast --workspace`. The 53 opt-in tests are outside that count. Another 28 selected GPU checks passed in separate processes. A clean replay of the four commands below reproduced all 16 rows of the two measurements.
+The [combined checkout](../README.md#reproduce-a-review) with #64, #65, #66 and experiments 13–22 produced tree `b94f06a4c34677219db39ba214dab85bb3b76c17`. All 1,895 enabled tests passed with `cargo test --locked --no-fail-fast --workspace`. The 53 opt-in tests are outside that count. Another 28 selected GPU checks passed in separate processes. A clean replay of the four checks below reproduced every before and after reading. The combined release build started with `--help` and `run --help` (local build ID `test-b94f06a4c3467721`). A [test-only adapter diagnostic](../TESTING.md#small-adapters-and-systems-with-two-gpus) also passed the 15 selected host checks on each of a dedicated and integrated Radeon.
 
 ## Reproduce
 

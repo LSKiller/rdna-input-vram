@@ -20,6 +20,30 @@ Use `--debug-layer` to add `detile_gpu::tests::gpu_matches_cpu_detile_byte_for_b
 
 The runner does not launch a title, install anything, collect controller identifiers or upload logs. Cargo uses the project's locked dependencies. The regular tests remain separate and run with `cargo test --locked --no-fail-fast --workspace`.
 
+### Small adapters and systems with two GPUs
+
+The optional large tile heap check from patch 14 requires at least 10 GiB of dedicated VRAM, over 1 GiB of local budget headroom and the normal large tile path. On a smaller card use `--skip-large-heap`. This omits only that check and reports its name. For example, `--skip-large-heap --expect 27` selects 27 checks on the cumulative `OwnedSlabs` checkout. It leaves the three PRs' 18 checks unchanged. Other checks still require D3D12 support, enhanced barriers and sufficient local headroom.
+
+To test a named GPU, use the [optional adapter diagnostic](tools/d3d12-test-adapter.patch) in a clean test worktree. Its code compiles only for tests. The runner requests a hardware adapter by exact DXGI description and checks the device returned by D3D12 after creation. If two adapters share a name this selects the first match. No Windows graphics preference is changed.
+
+The adapter subset includes only checks that use the layer's host device and can report which adapter ran them. The separate debug-layer check creates its own device. The example uses an integrated Radeon. Substitute the exact name on the test PC and use `--expect 6` for `Reviews` or `--expect 15` for `OwnedSlabs`.
+
+```powershell
+$tools = (Resolve-Path ..\rdna-input-vram\tools).Path
+$patch = "$tools\d3d12-test-adapter.patch"
+git apply --whitespace=error $patch
+if ($LASTEXITCODE) { throw 'Adapter diagnostic did not apply' }
+try {
+    python "$tools\gpu_checks.py" --adapter 'AMD Radeon(TM) Graphics' --expect 6
+    if ($LASTEXITCODE) { throw 'Device validation failed' }
+} finally {
+    git apply -R $patch
+    if ($LASTEXITCODE) { throw 'Check the adapter diagnostic diff in host.rs' }
+}
+```
+
+With the same test-only selection code, six cases from the three PRs together and 15 cases from the full set passed on **each** of an RX 9070 XT and an integrated AMD Radeon. These are repeat runs of existing checks. On the integrated device D3D12 reported unified memory. Pool readings track resource lifetime there and do not imply an equal reduction in dedicated VRAM.
+
 ## DualSense
 
 Use the same settings on the base and patch 01. Start with native PlayStation HID enabled, no virtual controller remapper and no forced SDL routing. Use two different physical controllers. The reader can identify the same unit across transports.
