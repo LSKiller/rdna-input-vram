@@ -12,7 +12,7 @@ From a [prepared source checkout](README.md#reproduce-a-review) with Windows bui
 python ..\rdna-input-vram\tools\gpu_checks.py --expect 18
 ```
 
-For [PR #67](https://git.gtahub.st/VGLALALA/vodka-rdna/pulls/67) alone (`VramEleven`), use `--expect 24`. For `VramReviews` or `FourReviews`, use `--expect 29`. With the cumulative `Detiling` set use `--expect 27`. With `OwnedSlabs` use `--expect 28`. With `RayTracing` use `--expect 29`. For any individual PR or a different checkout, use `--list` to see which tests are present. The list operation builds the executable and enumerates its checks without starting a GPU test. Each requested count includes the debug check if enabled. A missing test or mismatched count makes the command fail before that suite runs.
+For [PR #67](https://git.gtahub.st/VGLALALA/vodka-rdna/pulls/67) alone (`VramEleven`), use `--expect 24`. For `VramReviews` or `FourReviews`, use `--expect 29`. For the [additional candidates](README.md#additional-vram-candidates) use `--expect 16` with `VramNext` or `--expect 32` with `WithNext`. With the cumulative `Detiling` set use `--expect 27`. With `OwnedSlabs` use `--expect 28`. With `RayTracing` use `--expect 29`. For any individual PR or a different checkout, use `--list` to see which tests are present. The list operation builds the executable and enumerates its checks without starting a GPU test. Each requested count includes the debug check if enabled. A missing test or mismatched count makes the command fail before that suite runs.
 
 The two legacy ordering checks use `LARP_DEFER_LISTS=0` and `LARP_TILES_AFTER_COPIES=0` respectively. The small-copy check uses `LARP_PACK_COPIES=1` and the owned-slab lifetime check uses `LARP_COPY_SLAB=1`. Each setting applies only to its own test. The runner clears these overrides for the other child processes and leaves the parent environment intact.
 
@@ -22,11 +22,11 @@ The runner does not launch a title, install anything, collect controller identif
 
 ### Small adapters and systems with two GPUs
 
-The optional large tile heap check from patch 14 requires at least 10 GiB of dedicated VRAM, over 1 GiB of local budget headroom and the normal large tile path. On a smaller card use `--skip-large-heap`. This omits only that check and reports its name. For example, `--skip-large-heap --expect 27` selects 27 checks on the cumulative `OwnedSlabs` checkout. Use `--skip-large-heap --expect 28` for `RayTracing`, `VramReviews` or `FourReviews`. For `VramEleven` use `--skip-large-heap --expect 23`. The original `Reviews` set still has 18 checks. Other checks still require D3D12 support, enhanced barriers and sufficient local headroom.
+The optional large tile heap check from patch 14 requires at least 10 GiB of dedicated VRAM, over 1 GiB of local budget headroom and the normal large tile path. On a smaller card use `--skip-large-heap`. This omits only that check and reports its name. For example, `--skip-large-heap --expect 27` selects 27 checks on the cumulative `OwnedSlabs` checkout. Use `--skip-large-heap --expect 28` for `RayTracing`, `VramReviews` or `FourReviews`. For `VramEleven` use `--skip-large-heap --expect 23`. For `WithNext` the reduced count is 31. The original `Reviews` set still has 18 checks. Other checks still require D3D12 support, enhanced barriers and sufficient local headroom.
 
 To test a named GPU, use the [optional adapter diagnostic](tools/d3d12-test-adapter.patch) in a clean test worktree. Its code compiles only for tests. The runner requests a hardware adapter by exact DXGI description and checks the device returned by D3D12 after creation. If two adapters share a name this selects the first match. No Windows graphics preference is changed.
 
-The adapter subset includes only checks that use the layer's host device and can report which adapter ran them. The separate debug-layer check creates its own device. The example uses an integrated Radeon. Substitute the exact name on the test PC and use `--expect 6` for `Reviews` or `--expect 15` for `OwnedSlabs`. Use `--expect 16` for `RayTracing`.
+The adapter subset includes only checks that use the layer's host device and can report which adapter ran them. The separate debug-layer check creates its own device. The example uses an integrated Radeon. Substitute the exact name on the test PC and use `--expect 6` for `Reviews` or `--expect 15` for `OwnedSlabs`. Use `--expect 16` for `RayTracing` or `FourReviews`, `--expect 11` for `VramEleven`, `--expect 4` for `VramNext` or `--expect 19` for `WithNext`.
 
 ```powershell
 $tools = (Resolve-Path ..\rdna-input-vram\tools).Path
@@ -43,6 +43,20 @@ try {
 ```
 
 With the same test-only selection code, six cases from `Reviews` and 16 from `RayTracing` passed on **each** of an RX 9070 XT and an integrated AMD Radeon. These are repeat runs of existing checks. On the integrated device D3D12 reported unified memory. Pool readings track resource lifetime there and do not imply an equal reduction in dedicated VRAM.
+
+## Existing shader cache test directory
+
+On Windows the process ID can be reused while a previous writer test's pack directory is still present. If `pipeline::blobs::tests::flush_waits_for_writes_on_every_shard` fails with OS error 183 (`AlreadyExists`), use a fresh temporary directory for the tests or apply the [optional test fix](tools/blob-test-directories.patch) in a disposable checkout.
+
+```powershell
+$review = (Resolve-Path ..\rdna-input-vram).Path
+git apply --whitespace=error "$review\tools\blob-test-directories.patch"
+if ($LASTEXITCODE) { throw 'Directory test patch failed' }
+cargo test --locked -p larp-gpu --lib -- pipeline::blobs::tests:: --test-threads=4
+if ($LASTEXITCODE) { throw 'Blob tests failed' }
+```
+
+The patch claims a new directory atomically and retries only a name collision. It leaves existing files alone. On `5564fcd` all 11 tests in this group passed, and 100 forced collisions preserved the existing marker. This test-only change is separate from the runtime patches and test counts.
 
 ## Intermittent DXIL counter test
 

@@ -1,0 +1,148 @@
+diff --git a/crates/larp-gpu/src/rt.rs b/crates/larp-gpu/src/rt.rs
+index d2136f4829cf42f8e0a2c4169f57f95de9821db6..a4ae78bf536d7b594cbd1e71a40fa8ee9b20f6c8 100644
+--- a/crates/larp-gpu/src/rt.rs
++++ b/crates/larp-gpu/src/rt.rs
+@@ -1488,20 +1488,33 @@ struct LiveGpu {
+     offsets_gpu: u64,
+ }
+
++/// Even the empty snapshot has two separately aligned regions. A smaller
++/// tail cannot serve another upload, and a cursor would only pin the slab.
++fn room_for_live_table(cap: u64, used: u64) -> bool {
++    cap.saturating_sub(used) >= live_table_layout(0, 0).1
++}
++
++fn take_live_slice(cur: &mut Option<LiveSlabCursor>, total: u64) -> Option<(Arc<LiveSlab>, u64)> {
++    let c = cur.as_mut()?;
++    let at = c.used;
++    let end = at.checked_add(total)?;
++    if end > c.slab.cap {
++        return None;
++    }
++    if room_for_live_table(c.slab.cap, end) {
++        c.used = end;
++        Some((c.slab.clone(), at))
++    } else {
++        // Transfer the last reference held by the cursor to this snapshot.
++        Some((cur.take()?.slab, at))
++    }
++}
++
+ fn upload_live_tables(table: &[u64], offsets: &[u32]) -> Option<LiveGpu> {
+     let (offsets_at, total) = live_table_layout(table.len(), offsets.len());
+     let existing = {
+         let mut cur = LIVE_SLAB.lock().unwrap_or_else(|e| e.into_inner());
+-        cur.as_mut().and_then(|c| {
+-            let end = c.used.checked_add(total)?;
+-            if end <= c.slab.cap {
+-                let at = c.used;
+-                c.used = end;
+-                Some((c.slab.clone(), at))
+-            } else {
+-                None
+-            }
+-        })
++        take_live_slice(&mut cur, total)
+     };
+     let (slab, slice_at) = match existing {
+         Some(pair) => pair,
+@@ -1517,7 +1530,8 @@ fn upload_live_tables(table: &[u64], offsets: &[u32]) -> Option<LiveGpu> {
+             let slab = Arc::new(LiveSlab { resource: Some(resource), data, gpu, cap });
+             let old = {
+                 let mut cur = LIVE_SLAB.lock().unwrap_or_else(|e| e.into_inner());
+-                cur.replace(LiveSlabCursor { slab: slab.clone(), used: total })
++                let next = room_for_live_table(cap, total).then(|| LiveSlabCursor { slab: slab.clone(), used: total });
++                std::mem::replace(&mut *cur, next)
+             };
+             drop(old);
+             (slab, 0)
+@@ -1542,6 +1556,89 @@ fn upload_live_tables(table: &[u64], offsets: &[u32]) -> Option<LiveGpu> {
+     Some(LiveGpu { slab, table_gpu: base_gpu, offsets_gpu: base_gpu + offsets_at })
+ }
+
++#[cfg(test)]
++#[test]
++fn live_cursor_keeps_only_a_tail_large_enough_for_another_table() {
++    let min = live_table_layout(0, 0).1;
++    assert_eq!(min, 512);
++    for tail in [0, 256, min, min + 256] {
++        let cap = 2 * min + tail;
++        let slab = Arc::new(LiveSlab { resource: None, data: std::ptr::null_mut(), gpu: 0, cap });
++        let weak = Arc::downgrade(&slab);
++        let mut cur = Some(LiveSlabCursor { slab, used: 0 });
++        let (first, at) = take_live_slice(&mut cur, min).unwrap();
++        assert_eq!(at, 0);
++        assert!(take_live_slice(&mut cur, u64::MAX).is_none());
++        assert!(take_live_slice(&mut cur, cap).is_none());
++        let (last, at) = take_live_slice(&mut cur, min).unwrap();
++        assert_eq!(at, min);
++        assert!(Arc::ptr_eq(&first, &last));
++        assert_eq!(cur.is_some(), tail >= min);
++        if tail >= min {
++            let (reused, at) = take_live_slice(&mut cur, min).unwrap();
++            assert!(Arc::ptr_eq(&last, &reused));
++            assert_eq!(at, 2 * min);
++        }
++        assert!(cur.is_none());
++        drop(last);
++        assert_eq!(weak.strong_count(), 1);
++        drop(first);
++        assert!(weak.upgrade().is_none());
++    }
++}
++
++#[cfg(test)]
++#[test]
++#[ignore = "D3D12, run in a fresh process"]
++fn full_live_table_slab_follows_the_last_list_reference() {
++    use crate::hostmem::{Pool, now};
++    use std::time::{Duration, Instant};
++    let host = host().unwrap();
++    let bytes = || now().pools[Pool::RayTracing as usize].into_iter().sum::<u64>();
++    let base = bytes();
++    // With LARP_OPT_RELEASE_HELD, destruction can run on a worker.
++    let check_released = || {
++        let deadline = Instant::now() + Duration::from_secs(5);
++        while bytes() != base && Instant::now() < deadline {
++            std::thread::sleep(Duration::from_millis(1));
++        }
++        assert_eq!(bytes(), base);
++    };
++    let make = |n| upload_live_tables(&vec![1; n * 2], &vec![NONE; n]).unwrap();
++    let one = live_table_layout(2 * 26_208, 26_208).1;
++    assert_eq!(4 * one, LIVE_SLAB_MIN);
++    let list = host.new_list().unwrap();
++    let first = make(26_208);
++    let slab = Arc::downgrade(&first.slab);
++    let made = bytes() - base;
++    assert!(made >= LIVE_SLAB_MIN);
++    for i in 1..4 {
++        let next = make(26_208);
++        assert!(Arc::ptr_eq(&first.slab, &next.slab));
++        assert_eq!(next.table_gpu, first.table_gpu + i * one);
++        assert_eq!(next.offsets_gpu, first.offsets_gpu + i * one);
++        assert!(next.offsets_gpu < next.table_gpu + one);
++    }
++    assert!(LIVE_SLAB.lock().unwrap().is_none());
++    list.keep(first.slab.resource.as_ref().unwrap());
++    list.close();
++    drop(first);
++    assert!(slab.upgrade().is_none());
++    assert_eq!(bytes(), base + made);
++    list.release();
++    check_released();
++
++    // A single table can fill the slab on creation or exceed the minimum.
++    for n in [104_848, 131_072] {
++        let only = make(n);
++        assert_eq!(only.slab.cap, live_table_layout(2 * n, n).1);
++        assert!(LIVE_SLAB.lock().unwrap().is_none());
++        drop(only);
++        check_released();
++    }
++    eprintln!("live slab bytes released with the list={made}");
++}
++
+ /// The bottom levels alive, as a top level's instance pass reads them: the table of (name,
+ /// card address) in the order of the names (the two equal for a structure the title
+ /// allocates; the pass puts a prebuilt one's card address in place of its title address),

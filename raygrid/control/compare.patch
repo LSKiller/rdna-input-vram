@@ -1,0 +1,84 @@
+diff --git a/crates/larp-gpu/src/rr/raw/tests.rs b/crates/larp-gpu/src/rr/raw/tests.rs
+index 8417b5f034ccc4864b999b50c65240a12160a20d..ea15bd5d610e7cf25546c833c0d920d631452a60 100644
+--- a/crates/larp-gpu/src/rr/raw/tests.rs
++++ b/crates/larp-gpu/src/rr/raw/tests.rs
+@@ -405,6 +405,79 @@ fn a_recorded_list_keeps_its_ray_grid_across_a_resize() {
+     eprintln!("ray grid bytes released before replacement={idle} held through the fence={busy}");
+ }
+
++/// Case A uses the original allocation order. Case B calls the new production helper.
++/// Count only tracked committed ray grids, including the frame-number row.
++#[test]
++#[ignore = "isolated D3D12 raw grid resize comparison"]
++fn compare_ray_grid_resizes() {
++    use crate::hostmem::{Place, Pool, now};
++
++    let host = crate::host::host().unwrap();
++    let bytes = || now().pools[Pool::RayReconstruction as usize][Place::Card as usize];
++    let base = bytes();
++    let create = |extent| super::super::convert::create_texture(&host.device, extent, DXGI_FORMAT_R32_UINT).unwrap();
++    let cases = [
++        ([1920, 1080], [3840, 2160], false),
++        ([3840, 2160], [1920, 1080], false),
++        ([2560, 1440], [1280, 720], false),
++        ([1920, 1080], [1920, 1081], false),
++        ([1920, 1080], [2560, 1080], false),
++        ([1920, 1080], [1920, 1080], false),
++        ([1920, 1080], [3840, 2160], true),
++        ([3840, 2160], [1920, 1080], true),
++    ];
++    for pass in 0..4 {
++        for (case, (old, next, busy)) in cases.iter().copied().enumerate() {
++            let order = if (pass + case) % 2 == 0 { ['A', 'B'] } else { ['B', 'A'] };
++            for mode in order {
++                let first = create([old[0], old[1] + 1]);
++                let guard = busy.then(|| first.clone());
++                let mut held = Some((first, old));
++                let initial = bytes() - base;
++                let mut during = 0;
++                let mut calls = 0;
++                let mut make = |extent| {
++                    let grid = create(extent);
++                    during = bytes() - base;
++                    calls += 1;
++                    Ok::<_, ()>(grid)
++                };
++                let result = if mode == 'A' {
++                    match &held {
++                        Some((texture, was)) if *was == next => texture.clone(),
++                        _ => {
++                            let made = make([next[0], next[1] + 1]).unwrap();
++                            held = Some((made.clone(), next));
++                            made
++                        }
++                    }
++                } else {
++                    ray_target(&mut held, next, &mut make).unwrap()
++                };
++                assert_eq!(calls, usize::from(old != next));
++                // SAFETY: a live result of a successful creation or cache hit.
++                let desc = unsafe { result.GetDesc() };
++                assert_eq!([desc.Width as u32, desc.Height], [next[0], next[1] + 1]);
++                assert_eq!(desc.Format, DXGI_FORMAT_R32_UINT);
++                assert_eq!(&result, &held.as_ref().unwrap().0);
++                assert_eq!(held.as_ref().unwrap().1, next);
++                let after = bytes() - base;
++                drop(guard);
++                let settled = bytes() - base;
++                let peak = initial.max(during).max(after);
++                let overlap = old != next && (busy || mode == 'A');
++                assert_eq!(peak, if overlap { initial + settled } else { initial.max(settled) });
++                assert_eq!(after, if busy && old != next { initial + settled } else { settled });
++                drop((result, held));
++                assert_eq!(bytes(), base);
++                let [w, h] = old;
++                let [x, y] = next;
++                eprintln!("rdna_grid {case},{pass},{mode},{w},{h},{x},{y},{busy},{calls},{initial},{during},{after},{settled},{peak}");
++            }
++        }
++    }
++}
++
+ #[test]
+ fn the_ray_words_are_copied_with_the_number_of_their_frame() {
+     let Some(mut rig) = Rig::new() else { return eprintln!("no WARP device: skipped") };

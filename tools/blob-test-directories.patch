@@ -1,0 +1,56 @@
+diff --git a/crates/larp-gpu/src/pipeline/blobs.rs b/crates/larp-gpu/src/pipeline/blobs.rs
+index 42c4ff88e03ac3e3c6c4f2c0cd742d5ddbce7a34..65c115c45c70f38cc3d06902042449c60ee78cf4 100644
+--- a/crates/larp-gpu/src/pipeline/blobs.rs
++++ b/crates/larp-gpu/src/pipeline/blobs.rs
+@@ -1686,10 +1686,39 @@ mod tests {
+         assert_ne!(after[0], name("graphics", b"root", &[b"vertex", b"corrected"], "new state"));
+     }
+
++    // The writer pack can keep its lock file until the test process exits.
++    // A previous process may have used this PID. Claim a fresh directory
++    // atomically and never read or delete an earlier run's files.
++    fn test_root(case: &str) -> std::io::Result<PathBuf> {
++        let mut path = std::env::temp_dir().join(format!("larp-blob-{case}-{}", std::process::id()));
++        loop {
++            match std::fs::create_dir(&path) {
++                Ok(()) => return Ok(path),
++                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
++                    path.set_extension(TMP_SEQ.fetch_add(1, Relaxed).to_string());
++                }
++                Err(e) => return Err(e),
++            }
++        }
++    }
++
++    #[test]
++    fn test_roots_skip_an_existing_directory_without_touching_it() -> std::io::Result<()> {
++        let first = test_root("collision")?;
++        let marker = first.join("existing");
++        std::fs::write(&marker, b"keep")?;
++        let next = test_root("collision")?;
++        assert_ne!(first, next);
++        assert!(std::fs::read_dir(&next)?.next().is_none());
++        assert_eq!(std::fs::read(&marker)?, b"keep");
++        std::fs::remove_dir(next)?;
++        std::fs::remove_file(marker)?;
++        std::fs::remove_dir(first)
++    }
++
+     #[test]
+     fn scan_uses_metadata_and_load_validates_payload() -> std::io::Result<()> {
+-        let root = std::env::temp_dir().join(format!("larp-blob-scan-{}", std::process::id()));
+-        std::fs::create_dir(&root)?;
++        let root = test_root("scan")?;
+         let name = "01000000000000000000000000000000";
+         let key = parse_hex(name).unwrap();
+         let path = path_of(&root, name);
+@@ -1729,8 +1758,7 @@ mod tests {
+
+     #[test]
+     fn flush_waits_for_writes_on_every_shard() -> std::io::Result<()> {
+-        let root = std::env::temp_dir().join(format!("larp-blob-writers-{}", std::process::id()));
+-        std::fs::create_dir(&root)?;
++        let root = test_root("writers")?;
+         use_pipeline_cache(root.clone());
+         let dir = entries().expect("pipeline cache has an entries directory");
+         assert!(dir.starts_with(&root));

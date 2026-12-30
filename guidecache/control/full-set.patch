@@ -1,0 +1,199 @@
+diff --git a/crates/larp-gpu/src/rr/convert.rs b/crates/larp-gpu/src/rr/convert.rs
+index 85812b0b56c093d6bec2b26e55adeb2c190756b7..1fb5bc069c008dac6ba7974020a5160ca40e962a 100644
+--- a/crates/larp-gpu/src/rr/convert.rs
++++ b/crates/larp-gpu/src/rr/convert.rs
+@@ -367,7 +367,7 @@ impl Guide {
+ /// The targets made for one render size: the three guides always, the hit
+ /// distance and the reactive mask from the first frame that has their
+ /// input. Short gaps keep the allocation warm. Sustained memory pressure
+-/// can drop an unused hit distance or mask.
++/// can drop an unused output or a long-idle set.
+ struct Targets<T> {
+     size: [u32; 2],
+     guides: [T; 3],
+@@ -420,6 +420,7 @@ fn fill<T: Clone, E>(
+ // The host samples pressure at most once a second. Count the first sample
+ // as the start of the interval. Repeated use resets the count on that path.
+ const OPTIONAL_SAMPLES: u8 = 6;
++const GUIDE_SAMPLES: u8 = 16;
+
+ #[derive(Clone, Copy)]
+ struct Idle {
+@@ -430,7 +431,7 @@ struct Idle {
+ impl Idle {
+     const NEW: Self = Self { samples: 0, trimmed: false };
+
+-    fn trim(&mut self, present: bool, figures: Option<crate::cardmem::Figures>) -> bool {
++    fn trim(&mut self, present: bool, figures: Option<crate::cardmem::Figures>, limit: u8) -> bool {
+         if figures.is_some_and(|f| f.used < f.target()) {
+             self.trimmed = false;
+         }
+@@ -439,7 +440,7 @@ impl Idle {
+             return false;
+         }
+         self.samples += 1;
+-        if self.samples < OPTIONAL_SAMPLES {
++        if self.samples < limit {
+             return false;
+         }
+         // If needed again, keep this group until pressure has eased.
+@@ -449,10 +450,10 @@ impl Idle {
+     }
+ }
+
+-// Age the hit distance and mask independently across a resize or refill.
+-// Recreating the primary guides can be expensive. Leave them warm.
+-struct HeldTargets(Option<Targets<ID3D12Resource>>, [Idle; 2]);
++// One timer for the three guides, one each for the hit distance and mask.
++// Keep their cooldowns across an allocation failure, resize or refill.
++struct HeldTargets(Option<Targets<ID3D12Resource>>, [Idle; 3]);
+ // SAFETY: D3D12 resources are free-threaded; reached under `TARGETS`' lock.
+ unsafe impl Send for HeldTargets {}
+-static TARGETS: Mutex<HeldTargets> = Mutex::new(HeldTargets(None, [Idle::NEW; 2]));
++static TARGETS: Mutex<HeldTargets> = Mutex::new(HeldTargets(None, [Idle::NEW; 3]));
+
+@@ -464,17 +465,19 @@ pub(super) fn release_targets() {
+     drop(ring);
+ }
+
+-/// Use the host sweep's existing sample and skip a busy conversion.
+-/// Recorded lists retain the resources they name through completion.
++/// Called by the card heap sweep with its existing budget sample. Leave
++/// a busy conversion alone. Lists already recorded retain their own views.
+ pub(crate) fn trim_idle_guides(figures: Option<crate::cardmem::Figures>) {
+     let Ok(mut held) = TARGETS.try_lock() else { return };
+-    let HeldTargets(cache, [hit, mask]) = &mut *held;
+-    let trim_hit = hit.trim(cache.as_ref().is_some_and(|t| t.hit.is_some()), figures);
+-    let trim_mask = mask.trim(cache.as_ref().is_some_and(|t| t.reactive.is_some()), figures);
++    let HeldTargets(cache, [guides, hit, mask]) = &mut *held;
++    let all = guides.trim(cache.is_some(), figures, GUIDE_SAMPLES);
++    let trim_hit = hit.trim(cache.as_ref().is_some_and(|t| t.hit.is_some()), figures, OPTIONAL_SAMPLES);
++    let trim_mask = mask.trim(cache.as_ref().is_some_and(|t| t.reactive.is_some()), figures, OPTIONAL_SAMPLES);
++    let old = cache.take_if(|_| all);
+     let hit = cache.as_mut().and_then(|t| t.hit.take_if(|_| trim_hit));
+     let mask = cache.as_mut().and_then(|t| t.reactive.take_if(|_| trim_mask));
+     drop(held);
+-    drop((hit, mask));
++    drop((old, hit, mask));
+ }
+
+ const DEFAULT_HEAP: D3D12_HEAP_PROPERTIES = D3D12_HEAP_PROPERTIES {
+@@ -516,7 +519,8 @@ pub(super) fn create_texture(device: &ID3D12Device, size: [u32; 2], format: DXGI
+
+ fn targets(device: &ID3D12Device, size: [u32; 2], want: [bool; 2]) -> Result<Outputs, String> {
+     let mut held = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
+-    for (idle, requested) in held.1.iter_mut().zip(want) {
++    held.1[0].samples = 0;
++    for (idle, requested) in held.1[1..].iter_mut().zip(want) {
+         if requested {
+             idle.samples = 0;
+         }
+@@ -821,7 +825,7 @@ mod tests {
+     }
+
+     #[test]
+-    fn idle_optional_targets_need_continued_pressure_and_rearm_only_below_target() {
++    fn idle_targets_need_continued_pressure_and_rearm_only_below_target() {
+         use crate::cardmem::Figures;
+
+         let f = Figures { budget: 4 << 30, system: 8 << 30, used: 5 << 30 };
+@@ -830,33 +834,33 @@ mod tests {
+         let mut idle = Idle::NEW;
+         for stop in [None, within, recovered] {
+             for _ in 1..OPTIONAL_SAMPLES {
+-                assert!(!idle.trim(true, Some(f)));
++                assert!(!idle.trim(true, Some(f), OPTIONAL_SAMPLES));
+             }
+-            assert!(!idle.trim(true, stop));
++            assert!(!idle.trim(true, stop, OPTIONAL_SAMPLES));
+         }
+-        for _ in 0..OPTIONAL_SAMPLES {
+-            assert!(!idle.trim(false, Some(f)));
++        for _ in 0..GUIDE_SAMPLES {
++            assert!(!idle.trim(false, Some(f), GUIDE_SAMPLES));
+         }
+-        for _ in 1..OPTIONAL_SAMPLES {
+-            assert!(!idle.trim(true, Some(f)));
++        for _ in 1..GUIDE_SAMPLES {
++            assert!(!idle.trim(true, Some(f), GUIDE_SAMPLES));
+         }
+-        assert!(idle.trim(true, Some(f)));
++        assert!(idle.trim(true, Some(f), GUIDE_SAMPLES));
+         for stop in [None, within, Some(Figures { used: f.target(), ..f })] {
+-            assert!(!idle.trim(false, stop));
+-            for _ in 0..=OPTIONAL_SAMPLES {
+-                assert!(!idle.trim(true, Some(f)));
++            assert!(!idle.trim(false, stop, GUIDE_SAMPLES));
++            for _ in 0..=GUIDE_SAMPLES {
++                assert!(!idle.trim(true, Some(f), GUIDE_SAMPLES));
+             }
+         }
+-        assert!(!idle.trim(false, recovered));
+-        for _ in 1..OPTIONAL_SAMPLES {
+-            assert!(!idle.trim(true, Some(f)));
++        assert!(!idle.trim(false, recovered, GUIDE_SAMPLES));
++        for _ in 1..GUIDE_SAMPLES {
++            assert!(!idle.trim(true, Some(f), GUIDE_SAMPLES));
+         }
+-        assert!(idle.trim(true, Some(f)));
++        assert!(idle.trim(true, Some(f), GUIDE_SAMPLES));
+     }
+
+     #[test]
+     #[ignore = "isolated D3D12 budget sweep, conversion queue and memory account"]
+-    fn pressure_trims_only_optional_guides_and_honours_the_recorded_list() {
++    fn pressure_trims_only_idle_guides_and_honours_the_recorded_list() {
+         use crate::cardmem::Figures;
+         use crate::host::wait_test_support::QueueGate;
+         use crate::hostmem::{Place, Pool, now};
+@@ -877,7 +881,7 @@ mod tests {
+         let made = bytes() - base;
+         assert!(made > 0);
+         let busy = TARGETS.lock().unwrap();
+-        for _ in 0..(2 * OPTIONAL_SAMPLES) {
++        for _ in 0..GUIDE_SAMPLES {
+             sweep();
+         }
+         assert_eq!(busy.1[0].samples, 0);
+@@ -908,15 +912,11 @@ mod tests {
+         let fence: ID3D12Fence = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap() };
+         let gate = QueueGate::new(host, crate::queues::GRAPHICS, timeout);
+         host.run_own(&list.list, &fence, 1, None).unwrap();
+-        for _ in 1..(2 * OPTIONAL_SAMPLES) {
++        for _ in 1..GUIDE_SAMPLES {
+             assert!(TARGETS.lock().unwrap().0.is_some());
+             sweep();
+         }
+-        {
+-            let held = TARGETS.lock().unwrap();
+-            let warm = held.0.as_ref().unwrap();
+-            assert!(warm.hit.is_none() && warm.reactive.is_none());
+-        }
++        assert!(TARGETS.lock().unwrap().0.is_none());
+         assert_eq!(bytes(), base + made);
+         assert!(gate.is_closed());
+         drop(gate);
+@@ -929,12 +929,11 @@ mod tests {
+         // SAFETY: query the device after completion.
+         unsafe { host.device.GetDeviceRemovedReason() }.unwrap();
+         list.release();
+-        let warm = bytes() - base;
+-        assert!(warm > 0 && warm < made);
++        assert_eq!(bytes(), base);
+
+         // A refill during the same pressure episode stays warm.
+         drop(get([true, true]));
+-        for _ in 0..=(2 * OPTIONAL_SAMPLES) {
++        for _ in 0..=GUIDE_SAMPLES {
+             sweep();
+         }
+         assert_eq!(bytes(), base + made);
+@@ -944,7 +943,7 @@ mod tests {
+             sweep();
+         }
+         let guides = bytes() - base;
+-        assert_eq!(guides, warm);
++        assert!(guides > 0 && guides < made);
+         release_targets();
+         assert_eq!(bytes(), base);
+         eprintln!("guide bytes after optional trim={guides} all={made}");

@@ -3,7 +3,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Destination,
-    [ValidateSet('DualSense', 'VramLifetime', 'VramCleanup', 'VramEleven', 'VramReviews', 'FourReviews', 'Reviews', 'Streaming', 'Buffers', 'Reconstruction', 'Detiling', 'OwnedSlabs', 'RayTracing')]
+    [ValidateSet('Upstream', 'DualSense', 'VramLifetime', 'VramCleanup', 'VramEleven', 'VramReviews', 'FourReviews', 'VramNext', 'WithNext', 'Reviews', 'Streaming', 'Buffers', 'Reconstruction', 'Detiling', 'OwnedSlabs', 'RayTracing')]
     [string]$Set = 'Reviews',
     [string]$Source = '.'
 )
@@ -12,6 +12,10 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $base = '5564fcdbd3b48e52b9ccdd1167502db2a4d4c854'
+# The two preview sets add only the standalone runtime patches and their in-tree tests.
+$requested = $Set
+if ($Set -eq 'VramNext') { $Set = 'Upstream' }
+if ($Set -eq 'WithNext') { $Set = 'FourReviews' }
 $checkout = (Resolve-Path -LiteralPath $Source).Path
 $out = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Destination)
 if (Test-Path -LiteralPath $out) { throw "Choose a new directory. Already exists at $out" }
@@ -23,6 +27,7 @@ if ($LASTEXITCODE) { throw "The source checkout needs upstream commit $base" }
 
 # Tree IDs refer to file contents. Local commit IDs vary with the committer.
 $trees = @{
+    Upstream = '1da492158c59f31829b135e7b9c50c2a4a5f06b4'
     VramEleven = 'eb9033e71ecb352ad79da33d5146345948d00757'
     VramReviews = 'e1721ee4bd5880329646626b9f529b936a07d561'
     FourReviews = '0bb0eee38a95cee294c7daef963a5f80a9fa660d'
@@ -38,6 +43,7 @@ $trees = @{
     RayTracing = '0bec5b24c71f764ea06a88ef7a095aeaa8802bd0'
 }
 $series = @{
+    Upstream = @()
     VramEleven = @('standalone/0067-vram-eleven.patch')
     DualSense = @(
         'patches/0001-dualsense-input.patch'
@@ -98,11 +104,38 @@ git -C $checkout worktree add --detach $out $base
 if ($LASTEXITCODE) { throw 'Worktree creation failed' }
 foreach ($stage in $stages) {
     $paths = @($series[$stage] | ForEach-Object { Join-Path $root $_ })
-    git -C $out am --3way --whitespace=error @paths
-    if ($LASTEXITCODE) { throw "Could not apply $stage. Inspect git status in $out" }
+    if ($paths.Count -gt 0) {
+        git -C $out am --3way --whitespace=error @paths
+        if ($LASTEXITCODE) { throw "Could not apply $stage. Inspect git status in $out" }
+    }
     $tree = git -C $out rev-parse 'HEAD^{tree}'
     if ($LASTEXITCODE -or $tree -ne $trees[$stage]) { throw "Unexpected source tree for $stage ($tree)" }
     Write-Output "Verified $stage ($tree)"
+}
+if ($requested -ne $Set) {
+    $patches = @(
+        'raygrid/0024-idle-ray-grid.patch'
+        'livetables/0025-live-slab-tail.patch'
+        'guidecache/0026-idle-rr-targets.patch'
+    )
+    $expected = if ($requested -eq 'VramNext') {
+        @('3f699ce086a4cb2b96d9b3bce40bf700e4548885', '06753255f558f4ea69d2af2b60ed438d0e698586', 'b6a82ca348476b01a3b99641142a5ccc9e440d28')
+    } else {
+        @('81f65e3b2e17ab9df76efb8fe9bcda22a30dc60f', '593771be0410957a4cb834c4647197da477d3856', 'd3a17923fccf0f97b43336349bd09a101f32a2ff')
+    }
+    for ($i = 0; $i -lt $patches.Length; $i++) {
+        $patch = $patches[$i]
+        $file = Join-Path $root $patch
+        git -C $out apply --index --whitespace=error $file
+        if ($LASTEXITCODE) { throw "Cannot apply $patch. Inspect the new checkout at $out" }
+        $tree = git -C $out write-tree
+        if ($LASTEXITCODE -or $tree -ne $expected[$i]) { throw "Unexpected source tree for $patch ($tree)" }
+        git -C $out commit -q -m "Review $patch locally"
+        if ($LASTEXITCODE) { throw "Cannot commit locally. Inspect the new checkout at $out" }
+        $tree = git -C $out rev-parse 'HEAD^{tree}'
+        if ($LASTEXITCODE -or $tree -ne $expected[$i]) { throw "Unexpected committed tree for $patch ($tree)" }
+    }
+    Write-Output "Verified $requested ($tree)"
 }
 $changes = git -C $out status --porcelain --untracked-files=no
 if ($LASTEXITCODE -or $changes) { throw "Check the working files in $out" }

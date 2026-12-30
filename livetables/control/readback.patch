@@ -1,0 +1,138 @@
+diff --git a/crates/larp-gpu/src/rt.rs b/crates/larp-gpu/src/rt.rs
+index d2136f4829cf42f8e0a2c4169f57f95de9821db6..abb6b7ea6ad1172df883f2146b4a59dbe2bb6629 100644
+--- a/crates/larp-gpu/src/rt.rs
++++ b/crates/larp-gpu/src/rt.rs
+@@ -1481,6 +1481,119 @@ struct LiveSlabCursor {
+
+ static LIVE_SLAB: Mutex<Option<LiveSlabCursor>> = Mutex::new(None);
+
++#[cfg(test)]
++#[test]
++#[ignore = "isolated D3D12 table ownership and readback comparison"]
++fn compare_live_slab_uploads() {
++    use crate::host::wait_test_support::QueueGate;
++    use crate::hostmem::{Pool, now};
++    use std::time::{Duration, Instant};
++    let host = host().unwrap();
++    let account = || now().pools[Pool::RayTracing as usize];
++    let base = account();
++    let delta = || {
++        let v = account();
++        [v[0] - base[0], v[1] - base[1]]
++    };
++    let timeout = Duration::from_secs(5);
++    let groups: &[&[usize]] = &[
++        &[1], &[26_208; 4], &[13_104; 8], &[104_848], &[131_072],
++        &[104_832], &[104_832, 1], &[104_816, 1], &[104_864], &[1, 131_072],
++    ];
++    for (case, rows) in groups.iter().enumerate() {
++        assert!(LIVE_SLAB.lock().unwrap().is_none());
++        let list = host.new_list().unwrap();
++        let size = 32 * rows.len();
++        let back = host.read_back_buffer(Pool::ReadBack, size as u64).unwrap();
++        let mut expected = vec![0u8; size];
++        let mut seen = Vec::new();
++        for (i, &n) in rows.iter().enumerate() {
++            let table = (0..n * 2).map(|k| ((i as u64 + 1) << 40) + k as u64).collect::<Vec<_>>();
++            let offsets = (0..n).map(|k| ((i as u32 + 1) << 21) + k as u32).collect::<Vec<_>>();
++            let snapshot = upload_live_tables(&table, &offsets).unwrap();
++            let resource = snapshot.slab.resource.as_ref().unwrap();
++            let start = snapshot.table_gpu - snapshot.slab.gpu;
++            let at = snapshot.offsets_gpu - snapshot.slab.gpu;
++            let end = at + (n * 4) as u64;
++            assert!(start + (n * 16) as u64 <= at && end <= snapshot.slab.cap);
++            for &(id, l, r) in &seen {
++                assert!(id != snapshot.slab.gpu || end <= l || start >= r);
++            }
++            seen.push((snapshot.slab.gpu, start, end));
++            list.keep(resource);
++            let dest = 32 * i;
++            let last = n * 2 - 1;
++            expected[dest..dest + 8].copy_from_slice(&table[0].to_le_bytes());
++            expected[dest + 8..dest + 16].copy_from_slice(&table[last].to_le_bytes());
++            expected[dest + 16..dest + 20].copy_from_slice(&offsets[0].to_le_bytes());
++            expected[dest + 20..dest + 24].copy_from_slice(&offsets[n - 1].to_le_bytes());
++            // SAFETY: the source is a mapped GPU upload or upload buffer. The list
++            // keeps it and the test keeps the readback until the fence completes.
++            unsafe {
++                let d = dest as u64;
++                list.list.CopyBufferRegion(&back, d, resource, start, 8);
++                list.list.CopyBufferRegion(&back, d + 8, resource, start + 8 * last as u64, 8);
++                list.list.CopyBufferRegion(&back, d + 16, resource, at, 4);
++                list.list.CopyBufferRegion(&back, d + 20, resource, end - 4, 4);
++            }
++        }
++        list.close();
++        // SAFETY: fence retained through the wait below.
++        let fence: ID3D12Fence = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap() };
++        let gate = QueueGate::new(host, crate::queues::GRAPHICS, timeout);
++        host.run_own(&list.list, &fence, 1, None).unwrap();
++        let [busy_card, busy_pc] = delta();
++        let tail = LIVE_SLAB.lock().unwrap().as_ref().map(|c| c.slab.cap - c.used);
++        assert!(busy_card + busy_pc > 0 && gate.is_closed());
++        drop(gate);
++        let deadline = Instant::now() + timeout;
++        // SAFETY: back and the source list are alive until the queue finishes.
++        unsafe {
++            while fence.GetCompletedValue() == 0 {
++                assert!(Instant::now() < deadline, "table readback timed out");
++                std::thread::sleep(Duration::from_millis(1));
++            }
++            host.device.GetDeviceRemovedReason().unwrap();
++            let mut addr = std::ptr::null_mut();
++            back.Map(0, None, Some(&mut addr)).unwrap();
++            for d in (0..size).step_by(32) {
++                let actual = std::slice::from_raw_parts(addr.cast::<u8>().add(d), 24);
++                assert_eq!(actual, &expected[d..d + 24]);
++            }
++            back.Unmap(0, None);
++        }
++        assert_eq!(delta(), [busy_card, busy_pc]);
++        list.release();
++        let retained = LIVE_SLAB.lock().unwrap().as_ref().map(|c| c.slab.resource.as_ref().unwrap().clone());
++        let expected_after = retained.as_ref().map(|res| {
++            // SAFETY: the held reference keeps the resource alive.
++            let (mut properties, mut flags) = (D3D12_HEAP_PROPERTIES::default(), D3D12_HEAP_FLAGS::default());
++            unsafe { res.GetHeapProperties(Some(&mut properties), Some(&mut flags)).unwrap() };
++            // SAFETY: the cursor holds this buffer.
++            let bytes = unsafe { res.GetDesc().Width }.next_multiple_of(65536);
++            let mut v = [0; 2];
++            v[crate::hostmem::place_of(&properties) as usize] = bytes;
++            v
++        }).unwrap_or([0; 2]);
++        drop(retained);
++        let wait_for = |expected| {
++            let deadline = Instant::now() + timeout;
++            while delta() != expected && Instant::now() < deadline {
++                std::thread::sleep(Duration::from_millis(1));
++            }
++            assert_eq!(delta(), expected);
++        };
++        wait_for(expected_after);
++        let [after_card, after_pc] = delta();
++        let remaining = tail.map(|n| n as i64).unwrap_or(-1);
++        let checks = rows.len() * 24;
++        eprintln!("rdna_live {case},{checks},{busy_card},{busy_pc},{remaining},{after_card},{after_pc}");
++        let last = LIVE_SLAB.lock().unwrap().take();
++        drop(last);
++        wait_for([0; 2]);
++    }
++}
++
+ /// GPU-side slice of a [`Live`] snapshot's `table` and `offsets` arrays inside a [`LiveSlab`].
+ struct LiveGpu {
+     slab: Arc<LiveSlab>,
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -17215,6 +17245,10 @@ impl Host {
+     /// if the host has such heaps (`GPUUploadHeapSupported`; a large BAR).
+     /// Starts in the common state. Counted in `pool` (`crate::hostmem`).
+     pub(crate) fn card_mapped_buffer(&self, pool: Pool, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
++        #[cfg(test)]
++        if pool == crate::hostmem::Pool::RayTracing && std::env::var_os("RDNA_FORCE_UPLOAD").is_some() {
++            return None;
++        }
+         self.card_mapped_buffer_as(pool, size, false)
+     }
+

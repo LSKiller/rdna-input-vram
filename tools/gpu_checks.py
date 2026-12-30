@@ -11,6 +11,7 @@ import sys
 # Explicit names avoid running every ignored test, including unbounded benchmarks.
 # Each adapter check must initialize the host and report the device selected.
 ADAPTER_CHECKS = (
+    "rr::raw::tests::a_recorded_list_keeps_its_ray_grid_across_a_resize",
     "rr::convert::tests::conversions_on_one_list_share_the_ring_heap_until_the_list_is_released",
     "poolheap::alias_policy_tests::alias_heap_stays_counted_until_the_last_placed_resource_drops",
     "poolheap::cleanup_tests::placed_buffers_keep_the_heap_alive_after_pruning",
@@ -23,10 +24,13 @@ ADAPTER_CHECKS = (
     "framewarp::inactive_output_lives_through_successful_and_failed_recordings",
     "copyheaps::packing_tests::mixed_copies_keep_only_the_heaps_they_own",
     "rr::convert::refused_guides_live_only_until_their_recorded_conversion_finishes",
+    "rr::convert::tests::pressure_trims_only_idle_guides_and_honours_the_recorded_list",
+    "rr::convert::tests::pressure_trims_only_optional_guides_and_honours_the_recorded_list",
     "rr::convert::tests::title_mask_skips_fallback_until_the_input_is_unavailable",
     "detile_gpu::tests::pressure_trim_keeps_one_warm_detile_buffer",
     "ownedslab::tests::full_owned_slab_follows_the_last_buffer_held_by_a_list",
     "rt::stale_table_preserves_the_list_lease",
+    "rt::full_live_table_slab_follows_the_last_list_reference",
 )
 CHECKS = tuple(sorted(ADAPTER_CHECKS + (
     "copyback::readbacks::tests::a_shader_write_right_before_the_copy_lands_on_hardware",

@@ -1,0 +1,139 @@
+diff --git a/crates/larp-gpu/src/rr/raw.rs b/crates/larp-gpu/src/rr/raw.rs
+index 58ee8f8104698dd1802d11ea5be9c8302b31807e..a568d7f1c14c34110f3809df35763dde0cb5c289 100644
+--- a/crates/larp-gpu/src/rr/raw.rs
++++ b/crates/larp-gpu/src/rr/raw.rs
+@@ -228,6 +228,24 @@ struct Rays(Option<(ID3D12Resource, [u32; 2])>);
+ unsafe impl Send for Rays {}
+ static COPY: Mutex<Rays> = Mutex::new(Rays(None));
+
++/// The last row holds the frame number. A recorded copy or resolve keeps its
++/// own reference, so only an idle grid can disappear before its replacement.
++fn ray_target<T: Clone, E>(
++    held: &mut Option<(T, [u32; 2])>,
++    size: [u32; 2],
++    make: impl FnOnce([u32; 2]) -> Result<T, E>,
++) -> Result<T, E> {
++    if let Some((texture, was)) = held.as_ref()
++        && *was == size
++    {
++        return Ok(texture.clone());
++    }
++    *held = None;
++    let made = make([size[0], size[1] + 1])?;
++    *held = Some((made.clone(), size));
++    Ok(made)
++}
++
+ /// Copies the ray words the dispatch wrote at `slot`, and the number of its frame, to our
+ /// texture.
+ fn copy_rays(list: &HostList, bound: &mut dyn Bound, slot: Slot) -> Result<(), &'static str> {
+@@ -239,15 +257,10 @@ fn copy_rays(list: &HostList, bound: &mut dyn Bound, slot: Slot) -> Result<(), &
+     let host = crate::host::host().ok_or("no host device")?;
+     let target = {
+         let mut held = COPY.lock().unwrap_or_else(|e| e.into_inner());
+-        match &held.0 {
+-            Some((texture, was)) if *was == size => texture.clone(),
+-            _ => {
+-                let made = super::convert::create_texture(&host.device, [size[0], size[1] + 1], DXGI_FORMAT_R32_UINT)
+-                    .map_err(|_| "the ray words' copy could not be made")?;
+-                held.0 = Some((made.clone(), size));
+-                made
+-            }
+-        }
++        ray_target(&mut held.0, size, |extent| {
++            super::convert::create_texture(&host.device, extent, DXGI_FORMAT_R32_UINT)
++        })
++        .map_err(|_| "the ray words' copy could not be made")?
+     };
+     list.hold(Box::new(words.clone()));
+     list.keep(&target);
+diff --git a/crates/larp-gpu/src/rr/raw/tests.rs b/crates/larp-gpu/src/rr/raw/tests.rs
+index c0346440248297a6bddeba9ceca743cb931bbb7a..8417b5f034ccc4864b999b50c65240a12160a20d 100644
+--- a/crates/larp-gpu/src/rr/raw/tests.rs
++++ b/crates/larp-gpu/src/rr/raw/tests.rs
+@@ -326,6 +326,85 @@ fn ray_words_of_another_frame_write_nothing() {
+     assert!(first.iter().chain(&second).all(|&w| w == 0xdead));
+ }
+
++#[test]
++fn a_new_ray_grid_drops_the_old_copy_before_allocation_and_can_retry() {
++    let mut held = None;
++    let first = ray_target(&mut held, [12, 9], |extent| Ok::<_, ()>(Arc::new(extent))).unwrap();
++    assert_eq!(*first, [12, 10]);
++    let same = ray_target(&mut held, [12, 9], |_| Err(())).unwrap();
++    assert!(Arc::ptr_eq(&same, &first));
++    let idle = Arc::downgrade(&first);
++    drop((first, same));
++
++    let refused = ray_target(&mut held, [12, 8], |_| {
++        assert!(idle.upgrade().is_none());
++        Err("refused")
++    });
++    assert_eq!(refused.unwrap_err(), "refused");
++    assert!(held.is_none());
++
++    let busy = ray_target(&mut held, [12, 8], |extent| Ok::<_, ()>(Arc::new(extent))).unwrap();
++    let next = ray_target(&mut held, [10, 8], |extent| Ok::<_, ()>(Arc::new(extent))).unwrap();
++    assert_eq!(*busy, [12, 9]);
++    assert_eq!(*next, [10, 9]);
++    assert_eq!(Arc::strong_count(&busy), 1);
++    assert_eq!(held.unwrap().1, [10, 8]);
++}
++
++#[test]
++#[ignore = "requires an isolated D3D12 graphics queue and memory account"]
++fn a_recorded_list_keeps_its_ray_grid_across_a_resize() {
++    use crate::host::wait_test_support::QueueGate;
++    use crate::hostmem::{Place, Pool, now};
++    use std::time::{Duration, Instant};
++
++    let host = crate::host::host().unwrap();
++    let bytes = || now().pools[Pool::RayReconstruction as usize][Place::Card as usize];
++    let base = bytes();
++    let make = |extent| super::super::convert::create_texture(&host.device, extent, DXGI_FORMAT_R32_UINT);
++    let mut held = None;
++    drop(ray_target(&mut held, [1920, 1080], make).unwrap());
++    let idle = bytes() - base;
++    assert!(idle > 0);
++    let grid = ray_target(&mut held, [2560, 1440], |extent| {
++        assert_eq!(bytes(), base);
++        make(extent)
++    })
++    .unwrap();
++    let busy = bytes() - base;
++    assert!(busy > idle);
++    let list = host.new_list().unwrap();
++    list.keep(&grid);
++    let [there, back] = barriers::srv_to_uav_around(&grid);
++    barriers::record_textures(&list.list, &[there]);
++    barriers::record_textures(&list.list, &[back]);
++    list.close();
++    drop(grid);
++
++    let timeout = Duration::from_secs(5);
++    // SAFETY: the list owns the grid until the graphics queue signals this fence.
++    let fence: ID3D12Fence = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap() };
++    let gate = QueueGate::new(host, crate::queues::GRAPHICS, timeout);
++    host.run_own(&list.list, &fence, 1, None).unwrap();
++    drop(ray_target(&mut held, [1280, 720], make).unwrap());
++    assert!(bytes() > base + busy);
++    drop(held);
++    assert_eq!(bytes(), base + busy);
++    assert!(gate.is_closed());
++    drop(gate);
++    let deadline = Instant::now() + timeout;
++    // SAFETY: the device and fence are alive until after the list finishes.
++    while unsafe { fence.GetCompletedValue() } == 0 {
++        assert!(Instant::now() < deadline, "the ray grid list did not finish");
++        std::thread::sleep(Duration::from_millis(1));
++    }
++    // SAFETY: query the live device after completion.
++    unsafe { host.device.GetDeviceRemovedReason() }.unwrap();
++    list.release();
++    assert_eq!(bytes(), base);
++    eprintln!("ray grid bytes released before replacement={idle} held through the fence={busy}");
++}
++
+ #[test]
+ fn the_ray_words_are_copied_with_the_number_of_their_frame() {
+     let Some(mut rig) = Rig::new() else { return eprintln!("no WARP device: skipped") };

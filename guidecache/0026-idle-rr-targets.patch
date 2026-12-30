@@ -1,0 +1,236 @@
+diff --git a/crates/larp-gpu/src/heaps.rs b/crates/larp-gpu/src/heaps.rs
+index 02857f355889f75f4f0c207197ffebdb8e88921f..58cf151bab39c51852e319941856dd59f1f285ac 100644
+--- a/crates/larp-gpu/src/heaps.rs
++++ b/crates/larp-gpu/src/heaps.rs
+@@ -1037,3 +1037,5 @@ pub(crate) fn trim_idle_card_spare() {
+     // that has some)
+-    let Some(f) = crate::cardmem::figures() else { return };
++    let figures = crate::cardmem::figures();
++    crate::rr::trim_idle_guides(figures);
++    let Some(f) = figures else { return };
+     let urgent = crate::cardmem::take_urgent_trim();
+diff --git a/crates/larp-gpu/src/rr.rs b/crates/larp-gpu/src/rr.rs
+index 041ee9881c0d3dc59047ada2c2e00b682a35458a..19b8c790f650a7350c009333ab08e5ce605c607a 100644
+--- a/crates/larp-gpu/src/rr.rs
++++ b/crates/larp-gpu/src/rr.rs
+@@ -9,2 +9,3 @@
+ mod convert;
++pub(crate) use convert::trim_idle_guides;
+ pub mod raw;
+diff --git a/crates/larp-gpu/src/rr/convert.rs b/crates/larp-gpu/src/rr/convert.rs
+index 6421e64bba56f34754646b45ea489d6982b4895d..85812b0b56c093d6bec2b26e55adeb2c190756b7 100644
+--- a/crates/larp-gpu/src/rr/convert.rs
++++ b/crates/larp-gpu/src/rr/convert.rs
+@@ -368,4 +368,4 @@ impl Guide {
+ /// distance and the reactive mask from the first frame that has their
+-/// input, then kept while the size holds (an input that comes and goes
+-/// makes nothing again).
++/// input. Short gaps keep the allocation warm. Sustained memory pressure
++/// can drop an unused hit distance or mask.
+ struct Targets<T> {
+@@ -419,6 +419,40 @@ fn fill<T: Clone, E>(
+
+-struct HeldTargets(Option<Targets<ID3D12Resource>>);
++// The host samples pressure at most once a second. Count the first sample
++// as the start of the interval. Repeated use resets the count on that path.
++const OPTIONAL_SAMPLES: u8 = 6;
++
++#[derive(Clone, Copy)]
++struct Idle {
++    samples: u8,
++    trimmed: bool,
++}
++
++impl Idle {
++    const NEW: Self = Self { samples: 0, trimmed: false };
++
++    fn trim(&mut self, present: bool, figures: Option<crate::cardmem::Figures>) -> bool {
++        if figures.is_some_and(|f| f.used < f.target()) {
++            self.trimmed = false;
++        }
++        if !present || self.trimmed || figures.is_none_or(|f| f.used <= f.budget) {
++            self.samples = 0;
++            return false;
++        }
++        self.samples += 1;
++        if self.samples < OPTIONAL_SAMPLES {
++            return false;
++        }
++        // If needed again, keep this group until pressure has eased.
++        self.trimmed = true;
++        self.samples = 0;
++        true
++    }
++}
++
++// Age the hit distance and mask independently across a resize or refill.
++// Recreating the primary guides can be expensive. Leave them warm.
++struct HeldTargets(Option<Targets<ID3D12Resource>>, [Idle; 2]);
+ // SAFETY: D3D12 resources are free-threaded; reached under `TARGETS`' lock.
+ unsafe impl Send for HeldTargets {}
+-static TARGETS: Mutex<HeldTargets> = Mutex::new(HeldTargets(None));
++static TARGETS: Mutex<HeldTargets> = Mutex::new(HeldTargets(None, [Idle::NEW; 2]));
+
+@@ -432,2 +466,15 @@ pub(super) fn release_targets() {
+
++/// Use the host sweep's existing sample and skip a busy conversion.
++/// Recorded lists retain the resources they name through completion.
++pub(crate) fn trim_idle_guides(figures: Option<crate::cardmem::Figures>) {
++    let Ok(mut held) = TARGETS.try_lock() else { return };
++    let HeldTargets(cache, [hit, mask]) = &mut *held;
++    let trim_hit = hit.trim(cache.as_ref().is_some_and(|t| t.hit.is_some()), figures);
++    let trim_mask = mask.trim(cache.as_ref().is_some_and(|t| t.reactive.is_some()), figures);
++    let hit = cache.as_mut().and_then(|t| t.hit.take_if(|_| trim_hit));
++    let mask = cache.as_mut().and_then(|t| t.reactive.take_if(|_| trim_mask));
++    drop(held);
++    drop((hit, mask));
++}
++
+ const DEFAULT_HEAP: D3D12_HEAP_PROPERTIES = D3D12_HEAP_PROPERTIES {
+@@ -471,2 +518,7 @@ fn targets(device: &ID3D12Device, size: [u32; 2], want: [bool; 2]) -> Result<Out
+     let mut held = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
++    for (idle, requested) in held.1.iter_mut().zip(want) {
++        if requested {
++            idle.samples = 0;
++        }
++    }
+     fill(&mut held.0, size, want, |guide| {
+@@ -767,8 +819,138 @@ mod tests {
+         })
+         .unwrap()
+     }
+
++    #[test]
++    fn idle_optional_targets_need_continued_pressure_and_rearm_only_below_target() {
++        use crate::cardmem::Figures;
++
++        let f = Figures { budget: 4 << 30, system: 8 << 30, used: 5 << 30 };
++        let within = Some(Figures { used: f.budget, ..f });
++        let recovered = Some(Figures { used: f.target() - 1, ..f });
++        let mut idle = Idle::NEW;
++        for stop in [None, within, recovered] {
++            for _ in 1..OPTIONAL_SAMPLES {
++                assert!(!idle.trim(true, Some(f)));
++            }
++            assert!(!idle.trim(true, stop));
++        }
++        for _ in 0..OPTIONAL_SAMPLES {
++            assert!(!idle.trim(false, Some(f)));
++        }
++        for _ in 1..OPTIONAL_SAMPLES {
++            assert!(!idle.trim(true, Some(f)));
++        }
++        assert!(idle.trim(true, Some(f)));
++        for stop in [None, within, Some(Figures { used: f.target(), ..f })] {
++            assert!(!idle.trim(false, stop));
++            for _ in 0..=OPTIONAL_SAMPLES {
++                assert!(!idle.trim(true, Some(f)));
++            }
++        }
++        assert!(!idle.trim(false, recovered));
++        for _ in 1..OPTIONAL_SAMPLES {
++            assert!(!idle.trim(true, Some(f)));
++        }
++        assert!(idle.trim(true, Some(f)));
++    }
++
++    #[test]
++    #[ignore = "isolated D3D12 budget sweep, conversion queue and memory account"]
++    fn pressure_trims_only_optional_guides_and_honours_the_recorded_list() {
++        use crate::cardmem::Figures;
++        use crate::host::wait_test_support::QueueGate;
++        use crate::hostmem::{Place, Pool, now};
++        use std::time::{Duration, Instant};
++
++        let host = crate::host::host().unwrap();
++        let size = [1920, 1080];
++        let textures: Vec<_> = (0..4).map(|_| create_texture(&host.device, size, FORMAT).unwrap()).collect();
++        let hit = create_texture(&host.device, size, HIT_FORMAT).unwrap();
++        let inputs = std::array::from_fn(|i| Input { texture: &textures[i], view_format: 0 });
++        let kinds = Kinds::of(&Map::parse(super::super::BUILT_IN).unwrap());
++        let bytes = || now().pools[Pool::RayReconstruction as usize][Place::Card as usize];
++        let base = bytes();
++        let pressure = Figures { budget: 4 << 30, system: 8 << 30, used: 5 << 30 };
++        let sweep = || trim_idle_guides(Some(pressure));
++        let list = host.new_list().unwrap();
++        let out = record(&list, size, kinds, &inputs, Some(&hit), Some(&textures[0]), None).unwrap();
++        let made = bytes() - base;
++        assert!(made > 0);
++        let busy = TARGETS.lock().unwrap();
++        for _ in 0..(2 * OPTIONAL_SAMPLES) {
++            sweep();
++        }
++        assert_eq!(busy.1[0].samples, 0);
++        drop(busy);
++        let get = |want| targets(&host.device, size, want).unwrap();
++        for _ in 1..OPTIONAL_SAMPLES {
++            drop(get([true, false]));
++            sweep();
++        }
++        let again = get([false, true]);
++        assert_eq!(again.reactive, out.reactive);
++        drop(again);
++        for i in 1..=OPTIONAL_SAMPLES {
++            let frame = get([true, false]);
++            assert_eq!(frame.hit, out.hit);
++            assert_eq!(frame.albedo, out.albedo);
++            sweep();
++            let held = TARGETS.lock().unwrap();
++            assert_eq!(held.0.as_ref().unwrap().reactive.is_some(), i < OPTIONAL_SAMPLES);
++        }
++        assert!(list.kept_for_test(out.reactive.as_ref().unwrap()));
++        assert!(list.kept_for_test(out.hit.as_ref().unwrap()));
++        list.close();
++        drop(out);
++
++        let timeout = Duration::from_secs(5);
++        // SAFETY: the inputs stay in this test and the outputs on the list through completion.
++        let fence: ID3D12Fence = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap() };
++        let gate = QueueGate::new(host, crate::queues::GRAPHICS, timeout);
++        host.run_own(&list.list, &fence, 1, None).unwrap();
++        for _ in 1..(2 * OPTIONAL_SAMPLES) {
++            assert!(TARGETS.lock().unwrap().0.is_some());
++            sweep();
++        }
++        {
++            let held = TARGETS.lock().unwrap();
++            let warm = held.0.as_ref().unwrap();
++            assert!(warm.hit.is_none() && warm.reactive.is_none());
++        }
++        assert_eq!(bytes(), base + made);
++        assert!(gate.is_closed());
++        drop(gate);
++        let deadline = Instant::now() + timeout;
++        // SAFETY: the device and fence are alive through completion.
++        while unsafe { fence.GetCompletedValue() } == 0 {
++            assert!(Instant::now() < deadline, "guide conversion did not finish");
++            std::thread::sleep(Duration::from_millis(1));
++        }
++        // SAFETY: query the device after completion.
++        unsafe { host.device.GetDeviceRemovedReason() }.unwrap();
++        list.release();
++        let warm = bytes() - base;
++        assert!(warm > 0 && warm < made);
++
++        // A refill during the same pressure episode stays warm.
++        drop(get([true, true]));
++        for _ in 0..=(2 * OPTIONAL_SAMPLES) {
++            sweep();
++        }
++        assert_eq!(bytes(), base + made);
++        trim_idle_guides(Some(Figures { used: 0, ..pressure }));
++        for _ in 0..OPTIONAL_SAMPLES {
++            drop(get([false, false]));
++            sweep();
++        }
++        let guides = bytes() - base;
++        assert_eq!(guides, warm);
++        release_targets();
++        assert_eq!(bytes(), base);
++        eprintln!("guide bytes after optional trim={guides} all={made}");
++    }
++
+     #[test]
+     fn no_hit_distance_or_colour_makes_only_the_three_guides() {
+         let (mut held, mut made) = (None, Vec::new());
+         let out = fill_counted(&mut held, [1920, 1080], [false, false], &mut made);

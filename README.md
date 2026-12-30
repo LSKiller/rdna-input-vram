@@ -23,7 +23,40 @@ The original test series used the input pool from #65 and #66 for experiment 15.
 | `VramReviews` · #65–67 | 1,891 | 54 | 29 | `e1721ee4bd5880329646626b9f529b936a07d561` |
 | `FourReviews` · #64–67 | 1,896 | 54 | 29 | `0bb0eee38a95cee294c7daef963a5f80a9fa660d` |
 
+A [test-only adapter selector](tools/d3d12-test-adapter.patch) also verified 11 of the 24 checks in `VramEleven` and 16 of the 29 checks in `FourReviews` on each of an RX 9070 XT and an integrated Radeon. These are repeat runs of existing cases.
+
 All 24 merge orders of the four PR heads produced the same source tree on `5564fcd`. The workspace runs used one test thread and a fresh temporary directory. Each selected GPU check ran in its own process. The counts overlap. A game session, a physical controller and live NVIDIA runtime checks are still needed.
+
+## Additional VRAM candidates
+
+These three patches can be tried separately. They sit outside PRs #64–67. The names below work with [New-RdnaReview.ps1](tools/New-RdnaReview.ps1). Use a new destination and a local Git committer identity. The helper creates one local commit per experiment and checks each source tree.
+
+| Candidate | Controlled result | When it helps |
+|---|---|---|
+| [24 · Raw reflection grid](raygrid/README.md) | 40.3125 → 31.875 MiB for a 1080p ↔ 4K resize | Only when the old grid is idle and the experimental raw path is active |
+| [25 · Ray tracing table uploads](livetables/README.md) | 2–2.5 MiB released earlier in 128 of 160 pairs | A table slab cannot fit another slice and its last owner finishes |
+| [26 · Optional conversion outputs](guidecache/README.md) | 7 MiB at 1080p and 24.375 MiB at 4K for both optional outputs | Sustained over-budget samples and no requests for those outputs |
+
+Start with 25 for a test that can exercise GPU uploads and the fallback path without a vendor runtime. For 26, watch frame times when an input returns. The more aggressive full-set experiment has a higher reallocation cost and stays separate. None of the figures measures game-wide savings.
+
+| Checkout | Enabled tests passed | Opt-in tests excluded | Separate GPU checks passed | Tree |
+|---|---:|---:|---:|---|
+| `VramNext` · 24–26 on upstream | 1,866 | 41 | 16 | `b6a82ca348476b01a3b99641142a5ccc9e440d28` |
+| `WithNext` · 24–26 on all four PRs | 1,899 | 57 | 32 | `d3a17923fccf0f97b43336349bd09a101f32a2ff` |
+
+For a direct checkout of all three changes on the original base, use [test/vram-next](https://git.gtahub.st/LSKiller/vodka-rdna/src/branch/test/vram-next) at [69d3585](https://git.gtahub.st/LSKiller/vodka-rdna/commit/69d35851c893cdcd4ade783720227059108a30f5). The clone below has the same source tree as `VramNext`.
+
+```powershell
+git clone --branch test/vram-next --single-branch https://git.gtahub.st/LSKiller/vodka-rdna.git vodka-next
+if ($LASTEXITCODE) { throw 'Test branch clone failed' }
+git -C vodka-next rev-parse 'HEAD^{tree}'
+```
+
+The [GPU runner](tools/gpu_checks.py) accepts `--expect 16` for `VramNext` and `--expect 32` for `WithNext`. Use `--skip-large-heap --expect 31` on smaller adapters with `WithNext`. The [adapter selector](tools/d3d12-test-adapter.patch) confirmed 4 of the 16 checks and 19 of the 32 on each of the two Radeon devices. These counts overlap with the separate GPU checks.
+
+Run `python -B tools/test_measurements.py` from this guide directory to verify the case coverage, order balance and memory differences in all 800 published pairs. This checks the CSV files offline. The three individual guides explain how to collect fresh results.
+
+A local merge check covered every subset of the four PR heads and the three independent additions. All 448 ways to add one missing change to a subset converged on one source tree per resulting set. Compare `Upstream` to `VramNext` or `FourReviews` to `WithNext`. Use the separate control patches only to reproduce the measurements.
 
 ## Reproduce the earlier comparisons
 
@@ -56,12 +89,15 @@ Choose a **new destination** for each run. The script uses local patches, applie
 
 | `-Set` | Contents |
 |---|---|
+| `Upstream` | Original 5564fcd |
 | `DualSense` | Only #64 |
 | `VramLifetime` | Only #65 |
 | `VramCleanup` | Only #66 |
 | `VramEleven` | Only #67 |
 | `VramReviews` | #65, #66 and #67 |
 | `FourReviews` | All four PRs |
+| `VramNext` | 24–26 on the upstream base |
+| `WithNext` | 24–26 on FourReviews |
 | `Reviews` (default) | #64, #65 and #66 |
 | `Streaming` | Reviews and 13–16 |
 | `Buffers` | Reviews and 13–18 |

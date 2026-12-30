@@ -1,0 +1,85 @@
+diff --git a/crates/larp-gpu/src/rr/convert.rs b/crates/larp-gpu/src/rr/convert.rs
+index 85812b0b56c093d6bec2b26e55adeb2c190756b7..8ccc89b0d978e0c886864ce704b85ad046ff674b 100644
+--- a/crates/larp-gpu/src/rr/convert.rs
++++ b/crates/larp-gpu/src/rr/convert.rs
+@@ -809,2 +809,80 @@ mod tests {
+
++    // Identical requests with an in-budget control (A) or above-budget samples
++    // (B). Simulated samples exercise the policy without exhausting the device.
++    #[test]
++    #[ignore = "isolated D3D12 guide cache timing comparison"]
++    fn measure_idle_guide_pressure() {
++        use crate::cardmem::Figures;
++        use crate::hostmem::{Place, Pool, now};
++        use std::time::Instant;
++
++        let host = crate::host::host().unwrap();
++        let bytes = || now().pools[Pool::RayReconstruction as usize][Place::Card as usize];
++        let base = bytes();
++        let high = Figures { budget: 4 << 30, system: 8 << 30, used: 5 << 30 };
++        let low = Figures { used: 1 << 30, ..high };
++        let full_trim = std::env::var_os("RDNA_TEST_FULL_TRIM").is_some();
++        let cases = [
++            ("mask", Some([true, false]), OPTIONAL_SAMPLES),
++            ("hit", Some([false, true]), OPTIONAL_SAMPLES),
++            ("both", Some([false, false]), OPTIONAL_SAMPLES),
++            ("all", None, 16),
++            ("active", Some([true, true]), 16),
++            ("short", None, OPTIONAL_SAMPLES - 1),
++        ];
++        for (si, size) in [[1920, 1080], [2560, 1440], [3840, 2160]].into_iter().enumerate() {
++            let get = |want| targets(&host.device, size, want).unwrap();
++            drop(get([false, false]));
++            let primary = bytes() - base;
++            drop(get([true, true]));
++            release_targets();
++            assert_eq!(bytes(), base);
++            for pass in 0..4 {
++                for (ci, (case, active, n)) in cases.iter().copied().enumerate() {
++                    let order = if (pass + ci + si) % 2 == 0 { ['A', 'B'] } else { ['B', 'A'] };
++                    for mode in order {
++                        trim_idle_guides(Some(low));
++                        drop(get([true, true]));
++                        let full = bytes() - base;
++                        let mut sweep_max = 0;
++                        for _ in 0..n {
++                            if let Some(want) = active {
++                                drop(get(want));
++                            }
++                            let at = Instant::now();
++                            trim_idle_guides(Some(if mode == 'A' { low } else { high }));
++                            sweep_max = sweep_max.max(at.elapsed().as_nanos());
++                        }
++                        let remaining = bytes() - base;
++                        if mode == 'A' || case == "active" || case == "short" {
++                            assert_eq!(remaining, full);
++                        } else if case == "all" {
++                            assert_eq!(remaining, if full_trim { 0 } else { primary });
++                        } else {
++                            assert!(remaining < full && remaining > 0);
++                        }
++                        let at = Instant::now();
++                        let again = get([true, true]);
++                        let refill = at.elapsed().as_nanos();
++                        assert!(again.hit.is_some() && again.reactive.is_some());
++                        drop(again);
++                        assert_eq!(bytes(), base + full);
++                        // No second eviction of the same group in the same episode.
++                        for _ in 0..n {
++                            if let Some(want) = active {
++                                drop(get(want));
++                            }
++                            trim_idle_guides(Some(if mode == 'A' { low } else { high }));
++                        }
++                        assert_eq!(bytes(), base + full);
++                        release_targets();
++                        assert_eq!(bytes(), base);
++                        let [w, h] = size;
++                        eprintln!("rdna_rr_idle {pass},{mode},{w},{h},{case},{n},{full},{remaining},{sweep_max},{refill}");
++                    }
++                }
++            }
++        }
++    }
++
+     fn fill_counted(
