@@ -3,7 +3,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Destination,
-    [ValidateSet('Upstream', 'DualSense', 'VramLifetime', 'VramCleanup', 'VramEleven', 'VramReviews', 'FourReviews', 'VramNext', 'WithNext', 'Reviews', 'Streaming', 'Buffers', 'Reconstruction', 'Detiling', 'OwnedSlabs', 'RayTracing')]
+    [ValidateSet('Upstream', 'DualSense', 'VramLifetime', 'VramCleanup', 'VramEleven', 'VramReviews', 'FourReviews', 'VramNext', 'WithNext', 'VramChunks', 'WithChunks', 'Reviews', 'Streaming', 'Buffers', 'Reconstruction', 'Detiling', 'OwnedSlabs', 'RayTracing')]
     [string]$Set = 'Reviews',
     [string]$Source = '.'
 )
@@ -12,10 +12,10 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $base = '5564fcdbd3b48e52b9ccdd1167502db2a4d4c854'
-# The two preview sets add only the standalone runtime patches and their in-tree tests.
+# The preview sets add only the standalone runtime patches and their in-tree tests.
 $requested = $Set
-if ($Set -eq 'VramNext') { $Set = 'Upstream' }
-if ($Set -eq 'WithNext') { $Set = 'FourReviews' }
+if ($Set -in 'VramNext', 'VramChunks') { $Set = 'Upstream' }
+if ($Set -in 'WithNext', 'WithChunks') { $Set = 'FourReviews' }
 $checkout = (Resolve-Path -LiteralPath $Source).Path
 $out = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Destination)
 if (Test-Path -LiteralPath $out) { throw "Choose a new directory. Already exists at $out" }
@@ -113,15 +113,27 @@ foreach ($stage in $stages) {
     Write-Output "Verified $stage ($tree)"
 }
 if ($requested -ne $Set) {
-    $patches = @(
-        'raygrid/0024-idle-ray-grid.patch'
-        'livetables/0025-live-slab-tail.patch'
-        'guidecache/0026-idle-rr-targets.patch'
-    )
-    $expected = if ($requested -eq 'VramNext') {
-        @('3f699ce086a4cb2b96d9b3bce40bf700e4548885', '06753255f558f4ea69d2af2b60ed438d0e698586', 'b6a82ca348476b01a3b99641142a5ccc9e440d28')
-    } else {
-        @('81f65e3b2e17ab9df76efb8fe9bcda22a30dc60f', '593771be0410957a4cb834c4647197da477d3856', 'd3a17923fccf0f97b43336349bd09a101f32a2ff')
+    $patches = @()
+    $expected = @()
+    if ($requested -ne 'VramChunks') {
+        $patches += @(
+            'raygrid/0024-idle-ray-grid.patch'
+            'livetables/0025-live-slab-tail.patch'
+            'guidecache/0026-idle-rr-targets.patch'
+        )
+        if ($requested -eq 'VramNext') {
+            $expected += @('3f699ce086a4cb2b96d9b3bce40bf700e4548885', '06753255f558f4ea69d2af2b60ed438d0e698586', 'b6a82ca348476b01a3b99641142a5ccc9e440d28')
+        } else {
+            $expected += @('81f65e3b2e17ab9df76efb8fe9bcda22a30dc60f', '593771be0410957a4cb834c4647197da477d3856', 'd3a17923fccf0f97b43336349bd09a101f32a2ff')
+        }
+    }
+    if ($requested -in 'VramChunks', 'WithChunks') {
+        $patches += @('chunks/0028-scratch.patch', 'chunks/0029-order.patch')
+        if ($requested -eq 'VramChunks') {
+            $expected += @('8b494c681afbb5e0ab3a4d4d1229443180542af3', 'a7c88f7a55bcf1c02a3665f042680c00664788e6')
+        } else {
+            $expected += @('f7db49ffe0fdd931876f2267090ec730c3a2835a', '4f5c401a09b01d18b90ec66b2dcb6d306601ff3d')
+        }
     }
     for ($i = 0; $i -lt $patches.Length; $i++) {
         $patch = $patches[$i]

@@ -1,0 +1,33 @@
+diff --git a/crates/larp-gpu/src/copyback/readbacks/tests.rs b/crates/larp-gpu/src/copyback/readbacks/tests.rs
+index 1e44e80f0ba51b042c5cd52a1a5d60a84d31d569..2b45f6112bf4f32d2ddec4a4057dd9a2a90e6747 100644
+--- a/crates/larp-gpu/src/copyback/readbacks/tests.rs
++++ b/crates/larp-gpu/src/copyback/readbacks/tests.rs
+@@ -246,9 +246,7 @@ fn compare_full_object(
+     list.close();
+-    let behind = copyback::behind(host, &[&list], number, &mut Vec::new())
+-        .expect("full-object diagnostic compare");
+-    gpu_finished(
+-        host,
+-        queue,
+-        &[Some(list.list.cast().unwrap()), Some(behind)],
+-    );
++    let mut tail = None;
++    copyback::behind(host, &[&list], number, &mut Vec::new(), &mut tail);
++    let mut commands = vec![Some(list.list.cast().unwrap())];
++    tail.expect("full-object diagnostic compare").close(number, &mut commands);
++    gpu_finished(host, queue, &commands);
+     list.land_readbacks_for_test();
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index 12b8e1b9cc5c6343420fb2723613c7e7486c27bf..d8d4a35f375c9207f34b694907b695559e07ae70 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -6260,2 +6260,4 @@ impl State {
+                 if !needs_byte_views || cached_own.is_some() {
++                    #[cfg(feature = "diagnostics")]
++                    let pipeline = self.pipeline;
+                     if let Some(built) = self.built_mut_opt(compute, at) {
+@@ -6302,3 +6304,3 @@ impl State {
+                                     let place = (std::ptr::from_ref(t) as usize, slot, dword);
+-                                    crate::constcheck::read_past(place, address, size, end, computed, || program_of(self.pipeline, t));
++                                    crate::constcheck::read_past(place, address, size, end, computed, || program_of(pipeline, t));
+                                 }

@@ -1,0 +1,10 @@
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -3564,2 +3594,6 @@ pub(crate) static SCRATCH_ON_CARD: [std::sync::atomic::AtomicU64; 2] = [const {
+ fn scratch_buffer(host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
++    #[cfg(test)]
++    if std::env::var_os("RDNA_FORCE_UPLOAD").is_some() {
++        return host.upload_buffer(Pool::Bind, size);
++    }
+     if let Some(made) = host.card_mapped_buffer(Pool::Bind, size) {

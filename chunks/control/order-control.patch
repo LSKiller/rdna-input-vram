@@ -1,0 +1,157 @@
+diff --git a/crates/larp-gpu/src/sparse.rs b/crates/larp-gpu/src/sparse.rs
+index 6843a92f32b7cff3ab62b01379dd3a636845cb72..c6bc508e829d5b51df122d0fdfb2cae6d71e293f 100644
+--- a/crates/larp-gpu/src/sparse.rs
++++ b/crates/larp-gpu/src/sparse.rs
+@@ -731,2 +731,4 @@ fn coalesce_runs(sorted: impl IntoIterator<Item = TileRun>) -> Vec<TileRun> {
+ fn update(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
++    #[cfg(test)]
++    let measurement = std::time::Instant::now();
+     let group_key = |o: &Op| (o.resource.as_raw() as usize, o.heap.as_ref().map_or(0, |h| h.0.as_raw() as usize));
+@@ -748,2 +750,8 @@ fn update(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
+         let n = runs.len() as u32;
++        #[cfg(test)]
++        if group[0].heap.is_some() {
++            MEASURE_RUNS[0].fetch_add(1, Ordering::Relaxed);
++            MEASURE_RUNS[1].fetch_add(u64::from(n), Ordering::Relaxed);
++            MEASURE_RUNS[2].fetch_add(counts.iter().map(|&v| u64::from(v)).sum(), Ordering::Relaxed);
++        }
+         // SAFETY: our queue, a live reserved buffer and heap; arrays of `n` each; the regions lie
+@@ -765,2 +773,6 @@ fn update(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
+     }
++    #[cfg(test)]
++    if ops.first().is_some_and(|o| o.heap.is_some()) {
++        MEASURE_RUNS[3].fetch_add(measurement.elapsed().as_nanos() as u64, Ordering::Relaxed);
++    }
+ }
+@@ -1103 +1115,131 @@ mod span_tests {
+ }
++
++#[cfg(test)]
++static MEASURE_RUNS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
++
++#[cfg(test)]
++#[test]
++#[ignore = "isolated D3D12 mapping comparison"]
++fn measure_mapping_runs() {
++    use crate::hostmem::Pool;
++    use std::time::{Duration, Instant};
++    let host = crate::host::host().unwrap();
++    let tag = std::env::var("RDNA_TRACE").unwrap();
++    let (class, chunk, count, overlap) = match tag.as_str() {
++        "single" => (Class::Structures, TILE, 1, false),
++        "eight" => (Class::Structures, TILE, 8, false),
++        "overlap" => (Class::Structures, TILE, 48, true),
++        "cross" => (Class::Structures, TILE, 96, false),
++        "positions" => (Class::Positions, 1 << 20, 8, false),
++        "geometry" => (Class::Geometry, crate::pieces::chunk_size(), 4, false),
++        _ => panic!("missing trace"),
++    };
++    let id = class as usize;
++    let size = count * chunk;
++    let buf = Sparse::new(size, chunk, D3D12_RESOURCE_STATE_COMMON, class).unwrap();
++    let initial = HELD[id].load(Ordering::Relaxed);
++    let island = if overlap {
++        Some(buf.span(chunk * 16, chunk * 8).unwrap())
++    } else {
++        None
++    };
++    let whole = buf.span(0, size).unwrap();
++    assert_eq!(HELD[id].load(Ordering::Relaxed) - initial, size);
++    let resource = buf.resource();
++    let bytes = (size / TILE * 8) as usize;
++    let input: Vec<u8> = (0..bytes).map(|i| (i * 37 + i / 256 + 29) as u8).collect();
++    let (upload, dst) = host.upload_buffer(Pool::Upload, bytes as u64).unwrap();
++    let back = host.read_back_buffer(Pool::ReadBack, bytes as u64).unwrap();
++    let list = host.new_list().unwrap();
++    let commands: ID3D12GraphicsCommandList7 = list.list.cast().unwrap();
++    // SAFETY: all tiles in the resource have a live span. Read and write
++    // both ends of each tile. Keep all resources alive through the fence.
++    unsafe {
++        std::ptr::copy_nonoverlapping(input.as_ptr(), dst, bytes);
++        upload.Unmap(0, None);
++        for i in 0..size / TILE {
++            list.list
++                .CopyBufferRegion(resource, i * TILE, &upload, i * 8, 4);
++            list.list
++                .CopyBufferRegion(resource, (i + 1) * TILE - 4, &upload, i * 8 + 4, 4);
++        }
++        let barrier = D3D12_GLOBAL_BARRIER {
++            SyncBefore: D3D12_BARRIER_SYNC_COPY,
++            SyncAfter: D3D12_BARRIER_SYNC_COPY,
++            AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
++            AccessAfter: D3D12_BARRIER_ACCESS_COPY_SOURCE,
++        };
++        commands.Barrier(&[D3D12_BARRIER_GROUP {
++            Type: D3D12_BARRIER_TYPE_GLOBAL,
++            NumBarriers: 1,
++            Anonymous: D3D12_BARRIER_GROUP_0 {
++                pGlobalBarriers: &barrier,
++            },
++        }]);
++        for i in 0..size / TILE {
++            list.list
++                .CopyBufferRegion(&back, i * 8, resource, i * TILE, 4);
++            list.list
++                .CopyBufferRegion(&back, i * 8 + 4, resource, (i + 1) * TILE - 4, 4);
++        }
++    }
++    list.note_gpu_work();
++    list.close();
++    // Let the normal submission path order sparse mappings and both queues.
++    // A separate graphics list signals a private fence behind this work.
++    let wait = || {
++        let signal = host.new_list().unwrap();
++        signal.close();
++        // SAFETY: the live device owns the queue and signals this fence.
++        let fence: ID3D12Fence =
++            unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap() };
++        host.run_own(&signal.list, &fence, 1, None).unwrap();
++        let deadline = Instant::now() + Duration::from_secs(5);
++        // SAFETY: the fence and device stay live for the entire query.
++        unsafe {
++            while fence.GetCompletedValue() == 0 {
++                assert!(Instant::now() < deadline, "fence timeout");
++                std::thread::sleep(Duration::from_millis(1));
++            }
++            host.device.GetDeviceRemovedReason().unwrap();
++        }
++        signal.release();
++    };
++    let started = Instant::now();
++    host.execute(&[&list]);
++    let submit_ns = started.elapsed().as_nanos();
++    wait();
++    let [calls, runs, tiles, mapping_ns] =
++        std::array::from_fn(|i| MEASURE_RUNS[i].load(Ordering::Relaxed));
++    assert_eq!(tiles, size / TILE);
++    assert_eq!(MAPPED[id].load(Ordering::Relaxed), count);
++    // SAFETY: the fence completed. Only bytes in the readback are inspected.
++    unsafe {
++        let mut ptr = std::ptr::null_mut();
++        back.Map(0, None, Some(&mut ptr)).unwrap();
++        assert!(std::slice::from_raw_parts(ptr.cast::<u8>(), bytes) == input.as_slice());
++        back.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
++    }
++    list.release();
++    let buffer_id = buf.id;
++    drop((whole, island, buf));
++    for _ in 0..=count {
++        if !registry().buffers.contains_key(&buffer_id) {
++            break;
++        }
++        let finish = host.new_list().unwrap();
++        finish.note_gpu_work();
++        finish.close();
++        host.execute(&[&finish]);
++        wait();
++        finish.release();
++    }
++    assert!(!registry().buffers.contains_key(&buffer_id));
++    assert_eq!(HELD[id].load(Ordering::Relaxed), initial);
++    assert_eq!(MAPPED[id].load(Ordering::Relaxed), 0);
++    assert_eq!(UNMAPS[id].load(Ordering::Relaxed), count);
++    let copy = use_copy_queue_for_class(crate::host::copy_queue_tiles(), class);
++    eprintln!(
++        "rdna_runs trace={tag} copy={copy} calls={calls} regions={runs} tiles={tiles} map_ns={mapping_ns} submit_ns={submit_ns}"
++    );
++}

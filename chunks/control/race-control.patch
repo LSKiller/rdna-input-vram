@@ -1,0 +1,67 @@
+diff --git a/crates/larp-gpu/src/sparse.rs b/crates/larp-gpu/src/sparse.rs
+index 047e4046192e73a84e31706031e22a520332c72b..21a05cec6f2fac38a4ed31ff21a0caa27f80c94a 100644
+--- a/crates/larp-gpu/src/sparse.rs
++++ b/crates/larp-gpu/src/sparse.rs
+@@ -1141 +1141,62 @@ mod span_tests {
+ }
++
++#[cfg(test)]
++#[test]
++#[ignore = "D3D12 simultaneous allocation and release, run in a fresh process"]
++fn overlapping_sparse_allocations() {
++    use std::sync::Barrier;
++    const WORKERS: usize = 6;
++    let class = Class::Structures;
++    let width = TILE * 96;
++    let buffer = Sparse::new(width, TILE, D3D12_RESOURCE_STATE_COMMON, class).unwrap();
++    let held = || HELD[class as usize].load(Ordering::Relaxed);
++    let initial = held();
++    let check = |spans: &[Span]| {
++        let r = registry();
++        let entry = &r.buffers[&buffer.id];
++        let mut allocated = BTreeSet::new();
++        for c in 0..96 {
++            let users = spans
++                .iter()
++                .filter(|s| (s.first..=s.last).contains(&c))
++                .count();
++            let found = entry.chunks.get(&c);
++            assert_eq!(found.is_some(), users != 0);
++            assert_eq!(r.to_map.contains(&(buffer.id, c)), users != 0);
++            if let Some(k) = found {
++                assert_eq!(k.users, users as u32);
++                assert!(!k.mapped);
++                assert!(allocated.insert((k.tiles.heap().as_raw() as usize, k.tiles.at())));
++            }
++        }
++        assert_eq!(entry.chunks.len(), allocated.len());
++        assert_eq!(held() - initial, allocated.len() as u64 * TILE);
++    };
++    let mut previous: Vec<Span> = Vec::new();
++    for round in 0..64usize {
++        let gate = Barrier::new(WORKERS);
++        previous = std::thread::scope(|scope| {
++            let mut workers = Vec::new();
++            for worker in 0..WORKERS {
++                let (buffer, gate) = (&buffer, &gate);
++                let old = previous.pop();
++                workers.push(scope.spawn(move || {
++                    let start = (round * 17 + worker * 11) as u64 % 65;
++                    gate.wait();
++                    if (round + worker) % 2 == 0 {
++                        drop(old);
++                        buffer.span(start * TILE, 32 * TILE).unwrap()
++                    } else {
++                        let current = buffer.span(start * TILE, 32 * TILE).unwrap();
++                        drop(old);
++                        current
++                    }
++                }));
++            }
++            workers.into_iter().map(|j| j.join().unwrap()).collect()
++        });
++        check(&previous);
++    }
++    drop(previous);
++    check(&[]);
++}

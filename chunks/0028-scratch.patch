@@ -1,0 +1,160 @@
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 8229efaeddf2981f75cc4a868df16340f2ddce0b..ece9cdcfae7faaf83768c08575ed8c43431e0df9 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -3506,4 +3506,5 @@ unsafe impl Send for Chunk {}
+
+-/// Upload chunks handed out front to back: the chunks (each with its
+-/// bytes), the one in use and the bytes used in it.
++/// Upload chunks in allocation order. Only the last one accepts new
++/// writes. Its free range lies between constants growing from the front
++/// and table words growing from the back.
+ #[derive(Default)]
+@@ -3511,4 +3512,21 @@ struct Scratch {
+     chunks: Vec<(Chunk, u64)>,
+-    current: usize,
+-    used: u64,
++    free: std::ops::Range<u64>,
++}
++
++/// Both chunk sizes are multiples of 256. The front only advances in
++/// steps of 256 and the back only retreats in steps of 16. Alternating
++/// those requests therefore needs no padding between the two streams.
++fn scratch_cut(free: &mut std::ops::Range<u64>, len: u64, align: u64) -> Option<u64> {
++    debug_assert!(matches!(align, 16 | 256) && len > 0 && len.is_multiple_of(align));
++    if len > free.end - free.start {
++        return None;
++    }
++    if align == 16 {
++        free.end -= len;
++        Some(free.end)
++    } else {
++        let at = free.start;
++        free.start += len;
++        Some(at)
++    }
+ }
+@@ -3653,2 +3671,46 @@ mod spare_buffer_tests {
+
++    #[test]
++    fn scratch_streams_meet_exactly_and_a_miss_preserves_both_ends() {
++        use super::{SCRATCH_CHUNK, SCRATCH_FIRST, scratch_cut};
++        for size in [SCRATCH_FIRST, SCRATCH_CHUNK] {
++            let mut range = 0..size;
++            assert_eq!(scratch_cut(&mut range, 16, 16), Some(size - 16));
++            assert_eq!(scratch_cut(&mut range, 256, 256), Some(0));
++            assert_eq!(scratch_cut(&mut range, size - 512, 256), Some(256));
++            assert_eq!(scratch_cut(&mut range, 256, 256), None);
++            assert_eq!(scratch_cut(&mut range, 256, 16), None);
++            assert_eq!(range, size - 256..size - 16);
++            assert_eq!(scratch_cut(&mut range, 240, 16), Some(size - 256));
++            assert!(range.is_empty());
++            assert_eq!(scratch_cut(&mut range, 16, 16), None);
++        }
++    }
++
++    #[test]
++    fn scratch_cut_preserves_alignment_and_disjoint_ranges_for_mixed_orders() {
++        use super::scratch_cut;
++        for mask in 0..4096 {
++            let mut free = 0..4096;
++            let mut taken = [false; 256];
++            let mut bytes = 0;
++            for step in 0..12 {
++                let align = if mask & (1 << step) == 0 { 256 } else { 16 };
++                let len = align * (1 + step % 3);
++                let before = free.clone();
++                let Some(at) = scratch_cut(&mut free, len, align) else {
++                    assert!(bytes + len > 4096);
++                    assert_eq!(free, before);
++                    continue;
++                };
++                assert!(at.is_multiple_of(align));
++                for unit in &mut taken[(at / 16) as usize..((at + len) / 16) as usize] {
++                    assert!(!*unit);
++                    *unit = true;
++                }
++                bytes += len;
++                assert_eq!(free.end - free.start, 4096 - bytes);
++            }
++        }
++    }
++
+     #[test]
+@@ -12919,3 +12981,3 @@ impl HostList {
+             let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+-            (scratch.current, scratch.used) = (0, 0);
++            scratch.free = 0..0;
+             // Every submission of the list has run: nothing reads its
+@@ -13966,11 +14028,5 @@ impl HostList {
+         }
+-        // Align `s.used` up to `align` when a 256-byte allocation follows a 16-byte one.
+-        let mut at = s.used.next_multiple_of(align);
+-        // The chunk in use while `len` fits in what is left of it, else the
+-        // next one (a list's first chunk may be a small one).
+-        while s.current < s.chunks.len() && at + len > s.chunks[s.current].1 {
+-            (s.current, s.used) = (s.current + 1, 0);
+-            at = 0;
+-        }
+-        if s.current == s.chunks.len() {
++        let at = if let Some(at) = scratch_cut(&mut s.free, len, align) {
++            at
++        } else {
+             let size = if s.chunks.is_empty() && len <= SCRATCH_FIRST {
+@@ -13982,9 +14038,8 @@ impl HostList {
+             s.chunks.push((chunk, size));
+-            s.used = 0;
+-            at = 0;
+-        }
+-        let (data, gpu) = (s.chunks[s.current].0.data, s.chunks[s.current].0.gpu);
+-        s.used = at + len;
+-        let place = place.then(|| (lent(&s.chunks[s.current].0.buffer), at));
+-        Some((place, gpu + at, (data + at as usize) as *mut u8))
++            s.free = 0..size;
++            scratch_cut(&mut s.free, len, align)?
++        };
++        let chunk = &s.chunks.last()?.0;
++        let place = place.then(|| (lent(&chunk.buffer), at));
++        Some((place, chunk.gpu + at, (chunk.data + at as usize) as *mut u8))
+     }
+diff --git a/crates/larp-gpu/src/host/wait_test_support.rs b/crates/larp-gpu/src/host/wait_test_support.rs
+index 41b65932cde4e84ec7c3748006e41e948329e846..c1893cb7cc945eb08a9fed4339bf7b0ae780ba15 100644
+--- a/crates/larp-gpu/src/host/wait_test_support.rs
++++ b/crates/larp-gpu/src/host/wait_test_support.rs
+@@ -138,2 +138,36 @@ fn finish_constant_copies(host: &Host, list: &HostList, queue: usize) {
+
++#[test]
++#[ignore = "D3D12, run in a fresh process"]
++fn mixed_scratch_fits_one_first_chunk_and_resets_both_ends() {
++    let host = host().unwrap();
++    let list = host.new_list().unwrap();
++    for _ in 0..2 {
++        let mut base = None;
++        for i in 0..960 {
++            let (words, offset, gpu, dst) = list.scratch_words(4).unwrap();
++            let start = *base.get_or_insert(gpu - offset);
++            assert_eq!(offset, SCRATCH_FIRST - (i + 1) * 16);
++            assert_eq!(gpu, start + offset);
++            let (view, at, cbv, data) = list.scratch_view(256).unwrap();
++            assert_eq!(view.as_raw(), words.as_raw());
++            assert_eq!(at, i * 256);
++            assert_eq!(cbv, start + at);
++            assert_eq!(data as u64 + offset, dst as u64 + at);
++        }
++        let (gpu, _) = list.scratch(1024).unwrap();
++        assert_eq!(gpu, base.unwrap() + 960 * 256);
++        assert_eq!(list.scratch_kept(), SCRATCH_FIRST);
++        let (words, offset, _, _) = list.scratch_words(1).unwrap();
++        assert_eq!(offset, SCRATCH_CHUNK - 16);
++        // SAFETY: the list holds this chunk through the query.
++        assert_eq!(unsafe { words.GetDesc().Width }, SCRATCH_CHUNK);
++        assert_eq!(list.scratch_kept(), SCRATCH_FIRST + SCRATCH_CHUNK);
++        list.close();
++        list.reset();
++        assert_eq!(list.scratch_kept(), 0);
++    }
++    list.close();
++    list.release();
++}
++
+ #[test]

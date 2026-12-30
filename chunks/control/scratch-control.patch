@@ -1,0 +1,179 @@
+diff --git a/crates/larp-gpu/src/host/wait_test_support.rs b/crates/larp-gpu/src/host/wait_test_support.rs
+index 41b65932cde4e84ec7c3748006e41e948329e846..75a705a19cdbc6528730bd98896bba94c7c3afb8 100644
+--- a/crates/larp-gpu/src/host/wait_test_support.rs
++++ b/crates/larp-gpu/src/host/wait_test_support.rs
+@@ -207 +207,174 @@ fn card_constant_pool_limits_spare_vram_after_release() {
+ }
++
++#[test]
++#[ignore = "isolated D3D12 scratch comparison"]
++fn measure_scratch_streams() {
++    use std::time::Instant;
++    let host = host().unwrap();
++    let _submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
++    let tag = std::env::var("RDNA_TRACE").unwrap();
++    let compute = std::env::var("RDNA_QUEUE").unwrap() == "compute";
++    let queue = if compute {
++        crate::queues::COMPUTE
++    } else {
++        crate::queues::GRAPHICS
++    };
++    let (pairs, nwords, word_first, grouped) = match tag.as_str() {
++        "short" => (128, 4, true, false),
++        "small" => (768, 4, true, false),
++        "reverse" => (768, 4, false, false),
++        "wider" => (768, 16, true, false),
++        "grouped" => (768, 4, true, true),
++        "aligned" => (768, 64, true, false),
++        "large" => (10000, 4, true, false),
++        "boundary" => (16384, 4, true, false),
++        _ => panic!("missing trace"),
++    };
++    let code=compile(r#"
++cbuffer Addresses : register(b0) { uint tableOffset; uint last; uint index; };
++cbuffer Values : register(b1) { uint4 value; };
++ByteAddressBuffer tables : register(t0);
++RWByteAddressBuffer result : register(u0);
++[numthreads(1,1,1)]
++void main() {
++    result.Store4(index * 16, uint4(value.x, value.w, tables.Load(tableOffset), tables.Load(tableOffset + last)));
++}
++"#, windows::core::s!("main"),windows::core::s!("cs_5_1")).unwrap();
++    let root = root_signature_from_params(
++        &host.device,
++        &[
++            root_param_constants(0, 3),
++            root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_CBV, 1),
++            root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
++            root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
++        ],
++    )
++    .unwrap();
++    // SAFETY: the root signature and shader live through PSO construction.
++    let pso: ID3D12PipelineState = unsafe {
++        host.device
++            .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
++                pRootSignature: std::mem::transmute_copy(&root),
++                CS: D3D12_SHADER_BYTECODE {
++                    pShaderBytecode: code.as_ptr().cast(),
++                    BytecodeLength: code.len(),
++                },
++                ..Default::default()
++            })
++            .unwrap()
++    };
++    let selected: Vec<usize> = (0..pairs)
++        .filter(|i| {
++            *i < 2
++                || *i + 2 >= pairs
++                || i % 97 == 0
++                || matches!(*i,510..=514 | 961..=965 | 8702..=8706)
++        })
++        .collect();
++    let bytes = (selected.len() * 16) as u64;
++    let output = host.uav_buffer(Pool::Diagnostics, bytes).unwrap();
++    let back = host.read_back_buffer(Pool::ReadBack, bytes).unwrap();
++    let mapped = host.card_mapped_supported();
++    let make_list = || host.new_list_for(compute).unwrap();
++    let bind = || crate::hostmem::now().pools[Pool::Bind as usize];
++    let base = bind();
++    for wave in 0..3 {
++        let list = make_list();
++        let mut locations = vec![(0u64, 0u64, 0u64); pairs];
++        let constants = |i: usize, location: &mut (u64, u64, u64)| {
++            let (gpu, ptr) = list.scratch(256).unwrap();
++            assert!(gpu.is_multiple_of(256));
++            location.0 = gpu;
++            // SAFETY: the fresh 256-byte slot covers this constant vector.
++            unsafe {
++                ptr.cast::<[u32; 4]>()
++                    .write([i as u32, 0, 0, i as u32 ^ 0xabcdef01])
++            };
++        };
++        let tables = |i: usize, location: &mut (u64, u64, u64)| {
++            let (_, at, gpu, ptr) = list.scratch_words(nwords).unwrap();
++            assert!(gpu.is_multiple_of(16));
++            location.1 = gpu - at;
++            location.2 = at;
++            // SAFETY: each list has at least four words and is process-mapped.
++            unsafe {
++                ptr.cast::<u32>().write(i as u32 ^ 0x12233445);
++                ptr.cast::<u32>()
++                    .add(nwords - 1)
++                    .write(i as u32 ^ 0x88776655);
++            }
++        };
++        let start = Instant::now();
++        if grouped {
++            for (i, p) in locations.iter_mut().enumerate() {
++                tables(i, p);
++            }
++            for (i, p) in locations.iter_mut().enumerate() {
++                constants(i, p);
++            }
++        } else {
++            for (i, p) in locations.iter_mut().enumerate() {
++                if word_first {
++                    tables(i, p);
++                    constants(i, p);
++                } else {
++                    constants(i, p);
++                    tables(i, p);
++                }
++            }
++        }
++        let fill_ns = start.elapsed().as_nanos();
++        let kept = list.scratch_kept();
++        let account = bind();
++        let card = account[crate::hostmem::Place::Card as usize]
++            - base[crate::hostmem::Place::Card as usize];
++        let pc =
++            account[crate::hostmem::Place::Pc as usize] - base[crate::hostmem::Place::Pc as usize];
++        // SAFETY: every offset belongs to its chunk. Each invocation writes
++        // four words in a disjoint output slot. The list retains all chunks.
++        unsafe {
++            list.list.SetComputeRootSignature(&root);
++            list.list.SetPipelineState(&pso);
++            list.list
++                .SetComputeRootUnorderedAccessView(3, output.GetGPUVirtualAddress());
++            for (slot, &i) in selected.iter().enumerate() {
++                let (cbv, srv, at) = locations[i];
++                let info = [at as u32, (nwords as u32 - 1) * 4, slot as u32];
++                list.list
++                    .SetComputeRoot32BitConstants(0, 3, info.as_ptr().cast(), 0);
++                list.list.SetComputeRootConstantBufferView(1, cbv);
++                list.list.SetComputeRootShaderResourceView(2, srv);
++                list.list.Dispatch(1, 1, 1);
++            }
++        }
++        list.note_gpu_work();
++        finish_constant_copies(host, &list, queue);
++        let read = make_list();
++        // SAFETY: both resources cover the exact output length and the
++        // dispatch is complete. A second fence protects CPU mapping.
++        unsafe { read.list.CopyBufferRegion(&back, 0, &output, 0, bytes) };
++        finish_constant_copies(host, &read, queue);
++        read.release();
++        // SAFETY: the queue is finished. Read just the selected outputs.
++        unsafe {
++            let mut addr = std::ptr::null_mut();
++            back.Map(0, None, Some(&mut addr)).unwrap();
++            let out = std::slice::from_raw_parts(addr.cast::<[u32; 4]>(), selected.len());
++            for (&i, &actual) in selected.iter().zip(out) {
++                let v = i as u32;
++                assert_eq!(
++                    actual,
++                    [v, v ^ 0xabcdef01, v ^ 0x12233445, v ^ 0x88776655],
++                    "entry {i}"
++                );
++            }
++            back.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
++        }
++        list.release();
++        assert_eq!(list.scratch_kept(), 0);
++        let samples = selected.len();
++        eprintln!(
++            "rdna_scratch trace={tag} compute={compute} wave={wave} mapped={mapped} pairs={pairs} samples={samples} kept={kept} card={card} pc={pc} fill_ns={fill_ns}"
++        );
++    }
++}

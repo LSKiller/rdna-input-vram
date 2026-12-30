@@ -1,0 +1,61 @@
+diff --git a/crates/larp-gpu/src/sparse.rs b/crates/larp-gpu/src/sparse.rs
+index 6843a92f32b7cff3ab62b01379dd3a636845cb72..047e4046192e73a84e31706031e22a520332c72b 100644
+--- a/crates/larp-gpu/src/sparse.rs
++++ b/crates/larp-gpu/src/sparse.rs
+@@ -399,2 +399,5 @@ impl Sparse {
+                 if missing <= spares.len() {
++                    // tiles_many returns adjacent pieces in increasing heap
++                    // order. Keep that order so update can join adjacent runs.
++                    let mut available = spares.into_iter();
+                     for c in first..=last {
+@@ -405,3 +408,3 @@ impl Sparse {
+                         }
+-                        let tiles = spares.pop().expect("pre-allocated tile chunk");
++                        let tiles = available.next().expect("pre-allocated tile chunk");
+                         entry.chunks.insert(c, Chunk { users: 1, tiles, mapped: false, idle_at: None });
+@@ -414,3 +417,3 @@ impl Sparse {
+                     drop(r);
+-                    drop(spares);
++                    drop(available);
+                     return Some(Span { sparse: self.clone(), first, last });
+@@ -420,2 +423,3 @@ impl Sparse {
+             match crate::heaps::tiles_many(&host.device, crate::heaps::Kind::Card, self.class.pool(), self.chunk, need) {
++                Some(tiles) if spares.is_empty() => spares = tiles,
+                 Some(tiles) => spares.extend(tiles),
+@@ -963,2 +967,36 @@ mod tests {
+
++    #[test]
++    #[ignore = "D3D12 tiled resources, run in a fresh process"]
++    fn consecutive_chunks_keep_heap_order_and_release_unused_tiles() {
++        use super::{Class, D3D12_RESOURCE_STATE_COMMON, HELD, Ordering, Sparse, TILE, registry};
++        let class = Class::Structures;
++        let size = 8 * TILE;
++        let buffer = Sparse::new(size, TILE, D3D12_RESOURCE_STATE_COMMON, class).unwrap();
++        let held = || HELD[class as usize].load(Ordering::Relaxed);
++        let before = held();
++        let whole = buffer.span(0, size).unwrap();
++        let middle = buffer.span(2 * TILE, 3 * TILE).unwrap();
++        {
++            let r = registry();
++            let e = &r.buffers[&buffer.id];
++            let first = &e.chunks[&0].tiles;
++            let runs = coalesce_runs(e.chunks.iter().map(|(&c, k)| {
++                assert_eq!(k.tiles.heap(), first.heap());
++                assert_eq!(k.users, if (2..5).contains(&c) { 2 } else { 1 });
++                TileRun { tile: c, tiles: 1, heap_tile: Some((k.tiles.at() / TILE) as u32) }
++            }));
++            assert_eq!(runs, [TileRun { tile: 0, tiles: 8, heap_tile: Some((first.at() / TILE) as u32) }]);
++        }
++        assert_eq!(held(), before + size);
++        drop(whole);
++        assert_eq!(held(), before + 3 * TILE);
++        let again = buffer.span(0, size).unwrap();
++        assert_eq!(held(), before + size);
++        drop((middle, again));
++        assert_eq!(held(), before);
++        let r = registry();
++        assert!(r.buffers[&buffer.id].chunks.is_empty());
++        assert!(!r.to_map.iter().any(|&(id, _)| id == buffer.id));
++    }
++
+     #[test]

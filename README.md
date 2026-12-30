@@ -11,6 +11,20 @@ The four GTA Hub pull requests each target the same upstream revision. Reviewers
 
 The [individual follow-up patches 09–12](followup/README.md) remain available for testing each change on top of #65. Choose **either** those four patches **or** the single #66 patch. Applying both would duplicate the changes. All 1,250 enabled library tests passed with patches 01–12 together.
 
+## Scratch storage and sparse tile mappings
+
+[Try the two commits on GTA Hub](https://git.gtahub.st/LSKiller/vodka-rdna/src/branch/test/vram-chunks) or use the [individual patches and measurement tools](chunks/README.md). Both patches apply independently to `5564fcd`. PRs #64–67 remain unchanged.
+
+- **28** packs small descriptor lists and constants into opposite ends of a buffer. For 24 simultaneously held lists with 768 alternating pairs each, DXGI local usage rose by 102 MiB on the original and 6 MiB on the candidate. Grouping the same requests took 6 MiB on both. The result depends on the order and size of requests.
+- **29** preserves the order of tile allocations. A 96-tile test on the RX 9070 XT went from 96 mapping regions to one. It used the same 6 MiB and the same number of API calls. Smaller heaps needed two regions.
+
+| Helper setting | Contents | Enabled workspace tests passed | Opt-in tests excluded | Separate GPU checks passed |
+|---|---|---:|---:|---:|
+| `VramChunks` | 28 and 29 on upstream | 1,865 | 40 | 15 |
+| `WithChunks` | PRs #64–67 and 24–26, 28, 29 | 1,901 | 59 | 34 |
+
+Compare `Upstream` with `VramChunks` or `WithNext` with `WithChunks`. Neither includes experiment 27. The [GPU runner](tools/gpu_checks.py) accepts `--expect 15` or `--expect 34` respectively. Use `--skip-large-heap --expect 33` for the combined checkout on a smaller adapter. A [separate diagnostics fix](tools/diagnostics-build.patch) lets the optional feature build on the original revision.
+
 ## Test PR 67
 
 [PR #67](https://git.gtahub.st/VGLALALA/vodka-rdna/pulls/67) contains eleven commits for experiments 13–23. Use `VramEleven` for this PR alone or `FourReviews` to include #64, #65 and #66. Avoid adding 13–23 to either checkout a second time.
@@ -104,6 +118,8 @@ Choose a **new destination** for each run. The script uses local patches, applie
 | `FourReviews` | All four PRs |
 | `VramNext` | 24–26 on the upstream base |
 | `WithNext` | 24–26 on FourReviews |
+| `VramChunks` | 28–29 on upstream |
+| `WithChunks` | 28–29 on WithNext |
 | `Reviews` (default) | #64, #65 and #66 |
 | `Streaming` | Reviews and 13–16 |
 | `Buffers` | Reviews and 13–18 |

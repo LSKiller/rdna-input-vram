@@ -1,0 +1,109 @@
+diff --git a/crates/larp-gpu/src/host/wait_test_support.rs b/crates/larp-gpu/src/host/wait_test_support.rs
+index 41b65932cde4e84ec7c3748006e41e948329e846..6657997f8aaa7acf6c3a4677bf40f5d51cb6bcda 100644
+--- a/crates/larp-gpu/src/host/wait_test_support.rs
++++ b/crates/larp-gpu/src/host/wait_test_support.rs
+@@ -207 +207,104 @@ fn card_constant_pool_limits_spare_vram_after_release() {
+ }
++
++#[test]
++#[ignore = "D3D12 process memory comparison, one fresh process per point"]
++fn measure_scratch_lists() {
++    use crate::hostmem::Place;
++    let host = host().unwrap();
++    let _submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
++    assert!(host.card_mapped_supported());
++    let count: usize = std::env::var("RDNA_LISTS").unwrap().parse().unwrap();
++    assert!(matches!(count, 1 | 8 | 24));
++    let grouped = std::env::var("RDNA_TRACE").unwrap() == "grouped";
++    let lists: Vec<_> = (0..count).map(|_| host.new_list().unwrap()).collect();
++    let back = host
++        .read_back_buffer(Pool::ReadBack, (count * 64) as u64)
++        .unwrap();
++    let bind = || crate::hostmem::now().pools[Pool::Bind as usize];
++    let local = || host.video_memory().unwrap()[1];
++    let baseline = bind();
++    let base = local();
++    let measure = |stage: &str, wave: usize| {
++        let held: u64 = lists.iter().map(|list| list.scratch_kept()).sum();
++        let spare = SPARE.lock().unwrap().bytes;
++        let delta = local() as i128 - base as i128;
++        let totals = bind();
++        assert_eq!(totals[Place::Pc as usize], baseline[Place::Pc as usize]);
++        assert_eq!(
++            totals[Place::Card as usize] - baseline[Place::Card as usize],
++            held + spare
++        );
++        eprintln!(
++            "rdna_lists n={count} grouped={grouped} wave={wave} stage={stage} held={held} spare={spare} dxgi={delta}"
++        );
++    };
++    for wave in 0..2 {
++        let mut expected = vec![0u32; count * 16];
++        for (index, list) in lists.iter().enumerate() {
++            let mut write = |i: usize, table: bool| {
++                let (view, offset, _, ptr) = if table {
++                    list.scratch_words(4).unwrap()
++                } else {
++                    list.scratch_view(256).unwrap()
++                };
++                let marker = ((wave + 1) << 28 | index << 16 | i << 1 | usize::from(table)) as u32;
++                // SAFETY: this fresh range holds at least four bytes. Copies
++                // keep their source list and destination alive to the fence.
++                unsafe { ptr.cast::<u32>().write(marker) };
++                if i % 128 == 0 || matches!(i, 511 | 767) {
++                    let sample = match i {
++                        511 => 6,
++                        767 => 7,
++                        _ => i / 128,
++                    };
++                    let at = index * 16 + sample * 2 + usize::from(table);
++                    expected[at] = marker;
++                    unsafe {
++                        list.list
++                            .CopyBufferRegion(&back, (4 * at) as u64, &*view, offset, 4)
++                    };
++                }
++            };
++            for i in 0..768 {
++                write(i, true);
++                if !grouped {
++                    write(i, false);
++                }
++            }
++            if grouped {
++                for i in 0..768 {
++                    write(i, false);
++                }
++            }
++        }
++        measure("active", wave);
++        for list in &lists {
++            finish_constant_copies(host, list, crate::queues::GRAPHICS);
++        }
++        // SAFETY: all writers have finished. The readback contains the
++        // sampled constants and table entries, including the first rollover.
++        unsafe {
++            let mut mapped = std::ptr::null_mut();
++            back.Map(0, None, Some(&mut mapped)).unwrap();
++            assert!(expected.iter().all(|x| *x != 0));
++            assert_eq!(
++                std::slice::from_raw_parts(mapped.cast::<u32>(), expected.len()),
++                expected
++            );
++            back.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
++        }
++        for list in &lists {
++            list.reset();
++        }
++        measure("reset", wave);
++    }
++    for _ in 0..4 {
++        trim_idle_list_buffers(u64::MAX, 0);
++    }
++    measure("trimmed", 2);
++    assert_eq!(bind(), baseline);
++    for list in lists {
++        list.close();
++        list.release();
++    }
++}
